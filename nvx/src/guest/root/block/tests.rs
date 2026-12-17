@@ -69,6 +69,51 @@ fn the_superblock_names_an_erofs_uuid_or_none() {
 }
 
 #[test]
+fn the_superblock_names_the_ext4_geometry_and_honors_64bit_block_counts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let device = temporary.path().join("device");
+    let mut image = vec![0u8; 2048];
+    let set = |image: &mut [u8], range: std::ops::Range<usize>, value: &[u8]| {
+        image[1024 + range.start..1024 + range.end].copy_from_slice(value);
+    };
+    set(&mut image, 0x38..0x3A, &EXT4_MAGIC.to_le_bytes());
+    set(&mut image, 0x04..0x08, &300_u32.to_le_bytes());
+    set(&mut image, 0x18..0x1C, &2_u32.to_le_bytes());
+    set(&mut image, 0x20..0x24, &32_u32.to_le_bytes());
+    fs::write(&device, &image).unwrap();
+    assert_eq!(
+        ext4_geometry(&device).unwrap(),
+        Some(Ext4Geometry {
+            block_size: 4096,
+            blocks_count: 300,
+            blocks_per_group: 32,
+        })
+    );
+
+    // With the 64bit feature, the high block count extends the low one.
+    set(&mut image, 0x60..0x64, &EXT4_64BIT.to_le_bytes());
+    set(&mut image, 0x150..0x154, &1_u32.to_le_bytes());
+    fs::write(&device, &image).unwrap();
+    assert_eq!(
+        ext4_geometry(&device).unwrap().unwrap().blocks_count,
+        (1_u64 << 32) | 300
+    );
+
+    // Without the ext4 magic, or with impossible geometry, there is no geometry to use.
+    image[1024 + 0x38] ^= 1;
+    fs::write(&device, &image).unwrap();
+    assert_eq!(ext4_geometry(&device).unwrap(), None);
+    image[1024 + 0x38] ^= 1;
+    set(&mut image, 0x18..0x1C, &7_u32.to_le_bytes());
+    fs::write(&device, &image).unwrap();
+    assert!(ext4_geometry(&device).unwrap_err().raw_os_error().is_some());
+    set(&mut image, 0x18..0x1C, &2_u32.to_le_bytes());
+    set(&mut image, 0x20..0x24, &0_u32.to_le_bytes());
+    fs::write(&device, &image).unwrap();
+    assert!(ext4_geometry(&device).unwrap_err().raw_os_error().is_some());
+}
+
+#[test]
 fn the_superblock_tells_whether_an_ext4_journal_exists_and_needs_a_recovery() {
     let temporary = tempfile::tempdir().unwrap();
     let device = temporary.path().join("device");

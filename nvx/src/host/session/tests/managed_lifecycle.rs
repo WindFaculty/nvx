@@ -167,6 +167,8 @@ impl Guest {
                 ExecEvent::Stdout(chunk) => outcome.stdout.extend(chunk),
                 ExecEvent::Stderr(chunk) => outcome.stderr.extend(chunk),
                 ExecEvent::Acknowledged(count) => panic!("{argv:?} acknowledged {count} bytes"),
+                ExecEvent::Resources(_) => panic!("{argv:?} answered a resources request"),
+                ExecEvent::Service(_) => panic!("{argv:?} answered a service request"),
                 ExecEvent::Exit { category, status } => {
                     outcome.exit = Some((category, status));
                     return outcome;

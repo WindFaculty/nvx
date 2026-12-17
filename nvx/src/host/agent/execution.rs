@@ -5,7 +5,10 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::{Abandoned, Agent, AgentError, AgentErrorKind};
-use crate::host::session::ExecEvent as SessionEvent;
+use crate::host::session::{
+    self, ExecEvent as SessionEvent, ResourceRejected, ResourceRequest, ResourceState,
+    ServiceRejected, ServiceReply, ServiceRequest,
+};
 use crate::protocol::v2;
 
 /// How long dropping an execution waits to send its cancellation.
@@ -55,6 +58,13 @@ pub enum ExecEvent {
     /// The guest agent wrote this many more bytes of the standard input that
     /// [`Execution::send_stdin`] took into the workload's, which makes room for as many.
     StdinAcknowledged(u32),
+    /// The guest agent answered a resources request that [`Execution::request_resources`]
+    /// sent: the guest's state, or its refusal.
+    Resources(Result<ResourceState, ResourceRejected>),
+    /// The guest agent answered a service request that [`Execution::request_service`] sent: the
+    /// service reply, or its refusal, which carries `busy` when a guest agent refuses requests
+    /// while an execution runs.
+    Service(Result<ServiceReply, ServiceRejected>),
     /// The workload ended.
     Exit {
         /// How it ended.
@@ -134,6 +144,8 @@ impl<'a> Execution<'a> {
             SessionEvent::Stdout(data) => ExecEvent::Stdout(data),
             SessionEvent::Stderr(data) => ExecEvent::Stderr(data),
             SessionEvent::Acknowledged(count) => ExecEvent::StdinAcknowledged(count),
+            SessionEvent::Resources(result) => ExecEvent::Resources(result),
+            SessionEvent::Service(result) => ExecEvent::Service(result),
             SessionEvent::Exit { category, status } => {
                 self.finished = true;
                 ExecEvent::Exit {
@@ -168,6 +180,51 @@ impl<'a> Execution<'a> {
         self.agent.call(|session| {
             session
                 .send_stdin(request_id, data, deadline)
+                .map_err(Into::into)
+        })
+    }
+
+    /// Asks the guest agent to apply `request` while the workload runs, without waiting for its
+    /// result, which [`next_event`](Self::next_event) returns as [`ExecEvent::Resources`].
+    ///
+    /// The request does not interrupt the workload. The guest agent serves it between the
+    /// workload's output and input, so taking CPUs offline, some tens of milliseconds each,
+    /// briefly holds up their forwarding; a full pipe can stall the workload that long. A result
+    /// that has not arrived when the execution ends is discarded before the agent's next call, so
+    /// it never answers that call.
+    pub fn request_resources(
+        &mut self,
+        request: &ResourceRequest,
+        deadline: Instant,
+    ) -> Result<(), AgentError> {
+        self.running()?;
+        self.agent.call(|session| {
+            session
+                .request_resources(request, deadline)
+                .map_err(Into::into)
+        })
+    }
+
+    /// Asks the guest agent to serve a background service request while the workload runs,
+    /// without waiting for its result, which [`next_event`](Self::next_event) returns as
+    /// [`ExecEvent::Service`].
+    ///
+    /// The request does not interrupt the workload. A guest agent that refuses service requests
+    /// while an execution runs reports `busy`. A result that has not arrived when the execution
+    /// ends is discarded before the agent's next call, so it never answers that call.
+    pub fn request_service(
+        &mut self,
+        request: ServiceRequest,
+        deadline: Instant,
+    ) -> Result<(), AgentError> {
+        self.running()?;
+        let (op, payload, max_bytes) = self.agent.call(|_| {
+            session::encode_service(&request)
+                .map_err(|error| AgentError::invalid_request(error.into_message()))
+        })?;
+        self.agent.call(|session| {
+            session
+                .request_service(op, &payload, max_bytes, deadline)
                 .map_err(Into::into)
         })
     }

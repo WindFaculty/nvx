@@ -34,7 +34,8 @@
 //!
 //! Like the guest agent, the fake serves NVXC version 2 alone: a frame of another version, such
 //! as version 1, ends the session, as any malformed record does. A workload runs alone, and another
-//! `EXEC` gets `BUSY`, as other requests do while it runs; its output has no cap; its
+//! `EXEC` gets `BUSY`, as other requests do while it runs, except `RESOURCES`, which the fake
+//! serves while it runs too; its output has no cap; its
 //! standard input is what the host's `STDIN` frames sent, which the fake acknowledges as the
 //! workload reads it, until `STDIN_END`, and of which more than the window unacknowledged, or
 //! more after its end, ends the session; and a `STOP` while it sleeps or reads its input ends it
@@ -57,6 +58,10 @@
 //! directory; the fake omits both. Like BusyBox's `sh`, a script exports `SHLVL`, one higher
 //! than the value that it received as an unsigned 32-bit integer that wraps around, and its
 //! working directory as `PWD`, replacing entries with these names.
+//!
+//! Like the guest agent, the fake serves `RESOURCES` requests from eight possible CPUs, all
+//! online at boot, with 128 MiB of total memory and 64 MiB available; a request for more CPUs
+//! than possible, or a malformed payload, is refused with `invalid-request`.
 //!
 //! Kernel command-line tokens adjust the emulation: `fake_exit_on_start=CODE` fails the launch,
 //! `fake_vmm_failure=1` fails it as OpenVMM does once its VM worker cannot set up the io-uring of
@@ -108,8 +113,9 @@
 //! line takes `--processors` and at most one `--cpu-profile`, shares through one `--mount` or the
 //! children of an aggregate at `/run/nvx/shares`, whose relative policy paths name paths in the
 //! only share, as OpenVMM resolves them, and either boots a guest, with `--memory`, an existing
-//! `--kernel` and `--initrd`, and `--virtio-console console`, but no `--memory-capacity`, which
-//! OpenVMM takes only for a capture, or restores a snapshot, with `--restore-snapshot`, optional
+//! `--kernel` and `--initrd`, and `--virtio-console console`, with an optional
+//! `--memory-capacity` of a multiple of 128 MiB no smaller than `--memory`, or restores a snapshot,
+//! with `--restore-snapshot`, optional
 //! `--restore-processors`, `--restore-memory`, and `--restore-ready-path`, and at most one
 //! `--virtio-console`, `console` or `none`. It runs no guest: after `fake_boot_delay_ms=MS`,
 //! it prints that it booted or restored the microVM on standard output, writes an outcome report of
@@ -205,12 +211,13 @@ use std::time::{Duration, Instant};
 
 use crate::protocol::nvxs::ErrorCode;
 use crate::protocol::{
-    APP_CANCEL, APP_ERROR, APP_EXEC, APP_HEADER_LEN, APP_MAPS, APP_PING, APP_READY, APP_STDERR,
-    APP_STDOUT, APP_STOP, APP_STOPPED, BUSY, CAPABILITY_LEN, CWD_FAILED, INVALID_REQUEST,
-    LAUNCH_FAILED, MAPPING_FAILED, MAPPINGS_INCOMPLETE, MAPS_TOKEN, MAX_HOST_MAPPINGS, MapsPayload,
-    OUTER_DATA, OUTER_ERROR, OUTER_HEADER_LEN, OUTER_HOST_ATTACH, OUTER_READY, OUTER_WAIT,
-    OuterHeader, UNSUPPORTED_OPERATION, decode_exec_payload, decode_maps_payload,
-    decode_outer_header, encode_outer, v2,
+    APP_CANCEL, APP_ERROR, APP_EXEC, APP_HEADER_LEN, APP_MAPS, APP_PING, APP_READY, APP_RESOURCES,
+    APP_STDERR, APP_STDOUT, APP_STOP, APP_STOPPED, BUSY, CAPABILITY_LEN, CWD_FAILED,
+    INVALID_REQUEST, LAUNCH_FAILED, MAPPING_FAILED, MAPPINGS_INCOMPLETE, MAPS_TOKEN,
+    MAX_HOST_MAPPINGS, MapsPayload, OUTER_DATA, OUTER_ERROR, OUTER_HEADER_LEN, OUTER_HOST_ATTACH,
+    OUTER_READY, OUTER_WAIT, OuterHeader, ResourcesMemoryAction, ResourcesReply,
+    UNSUPPORTED_OPERATION, decode_exec_payload, decode_maps_payload, decode_outer_header,
+    decode_resources_request, encode_outer, encode_resources_reply, v2,
 };
 
 /// Largest workload-output frame emitted by the fake guest.
@@ -1405,7 +1412,9 @@ fn program_name() -> String {
 
 /// Parses the OpenVMM command line plus fake controls, rejecting unsupported combinations.
 fn parse(program: &str, arguments: &[String]) -> Result<Options, String> {
-    const VALUED: [&str; 28] = [
+    const VALUED: [&str; 30] = [
+        "--microvm-management",
+        "--virtio-vsock-path",
         "--mount-aggregate",
         "--mount-child",
         "--mount-deny",
@@ -1631,6 +1640,26 @@ fn parse(program: &str, arguments: &[String]) -> Result<Options, String> {
         let (workload_uid, kernel) = check_boot(&values)?;
         (workload_uid, kernel, None)
     };
+    if values.contains_key("--virtio-vsock-path") && (capture || restore.is_some()) {
+        return Err(
+            "microVM snapshots do not support virtio-vsock; capture or restore without \
+             --virtio-vsock-path"
+                .to_owned(),
+        );
+    }
+    for (option, description) in [
+        ("--microvm-management", "management socket"),
+        ("--virtio-vsock-path", "virtio-vsock base path"),
+    ] {
+        for path in values.get(option).into_iter().flatten() {
+            if path.len() >= 108 {
+                return Err(format!(
+                    "the {description} {path} must be shorter than 108 bytes including its \
+                     terminating NUL"
+                ));
+            }
+        }
+    }
     let capture_options = if capture {
         if !sandbox {
             return Err("a capture takes sandbox block devices".to_owned());
@@ -2063,9 +2092,9 @@ fn run_lifecycle(command_line: &str) -> Result<(Lifecycle, u32), String> {
 /// fake records the command line, and the snapshot directory of a restore.
 ///
 /// A run takes `--processors`, a positive count, and at most one `--cpu-profile`. A cold boot
-/// takes `--memory` in MiB, a `--memory-capacity` in MiB only with `--snapshot-destination`, as
-/// OpenVMM takes it, and an existing `--kernel` and `--initrd`, and records its command line next
-/// to the kernel. A restore takes
+/// takes `--memory` in MiB, an optional `--memory-capacity` in MiB of a multiple of 128 MiB no
+/// smaller than `--memory`, as OpenVMM takes it, and an existing `--kernel` and `--initrd`, and
+/// records its command line next to the kernel. A restore takes
 /// `--restore-snapshot`, next to which it records its command line, at most one each of
 /// `--restore-processors`, which cannot exceed `--processors`, `--restore-memory` in MiB, and
 /// `--restore-ready-path`, and none of the options of a cold boot.
@@ -2113,8 +2142,27 @@ fn check_run_boot(
     exactly_once(values, "--memory")?;
     mib("--memory")?;
     mib("--memory-capacity")?;
-    if values.contains_key("--memory-capacity") && !values.contains_key("--snapshot-destination") {
-        return Err("--memory-capacity requires --snapshot-destination".to_owned());
+    if let Some(capacity_value) = at_most_once(values, "--memory-capacity")? {
+        let memory_value = exactly_once(values, "--memory")?;
+        let memory = memory_value
+            .strip_suffix('M')
+            .and_then(|mib| mib.parse::<u64>().ok())
+            .and_then(|mib| mib.checked_mul(MIB))
+            .ok_or_else(|| format!("invalid --memory {memory_value}"))?;
+        let capacity = capacity_value
+            .strip_suffix('M')
+            .and_then(|mib| mib.parse::<u64>().ok())
+            .and_then(|mib| mib.checked_mul(MIB))
+            .ok_or_else(|| format!("invalid --memory-capacity {capacity_value}"))?;
+        if !memory.is_multiple_of(MEMORY_CAPACITY_ALIGNMENT)
+            || !capacity.is_multiple_of(MEMORY_CAPACITY_ALIGNMENT)
+            || capacity < memory
+        {
+            return Err(
+                "--memory-capacity must be a multiple of 128 MiB no smaller than --memory"
+                    .to_owned(),
+            );
+        }
     }
     let kernel = PathBuf::from(exactly_once(values, "--kernel")?);
     for path in [&kernel, &PathBuf::from(exactly_once(values, "--initrd")?)] {
@@ -2528,6 +2576,16 @@ struct Guest {
     files: BTreeSet<String>,
     /// Entries of the host mapping table mounted so far.
     mapped: Vec<Mapped>,
+    /// The CPUs that the fake guest can have online.
+    possible_cpus: u32,
+    /// The CPUs that are online in the fake guest.
+    online_cpus: u32,
+    /// The fake guest's total memory, in KiB.
+    mem_total_kib: u64,
+    /// The fake guest's available memory, in KiB.
+    mem_available_kib: u64,
+    /// The hotplugged memory blocks that are online in the fake guest, beyond its boot block.
+    hotplugged_blocks: BTreeSet<u64>,
 }
 
 impl Guest {
@@ -2560,6 +2618,11 @@ impl Guest {
                 .collect(),
             files: BTreeSet::new(),
             mapped: Vec::new(),
+            possible_cpus: 8,
+            online_cpus: 8,
+            mem_total_kib: 128 * 1024,
+            mem_available_kib: 64 * 1024,
+            hotplugged_blocks: BTreeSet::new(),
         }
     }
 
@@ -2843,6 +2906,7 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                         self.send(APP_ERROR, request_id, status, category.as_bytes())?;
                     }
                 },
+                APP_RESOURCES => self.resources(request_id, &payload, guest)?,
                 // The targeted workload already finished.
                 APP_CANCEL => {}
                 APP_STOP if options.ignore_stop => {}
@@ -2859,7 +2923,7 @@ impl<S: Read + Write + Pending> Session<'_, S> {
     /// Handles control traffic that arrives while workload `request_id` runs. The workload's
     /// standard input of version 2 queues for it, under the window; bytes beyond it, or after its
     /// end, fail the session.
-    fn interrupt(&mut self, request_id: u64) -> io::Result<Interrupt> {
+    fn interrupt(&mut self, request_id: u64, guest: &mut Guest) -> io::Result<Interrupt> {
         while self.stream.pending()? {
             match self.request()? {
                 None => return Ok(Interrupt::Disconnected),
@@ -2884,11 +2948,81 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                 {
                     return Ok(Interrupt::Cancel);
                 }
+                Some(Request::App(APP_RESOURCES, id, payload)) => {
+                    self.resources(id, &payload, guest)?;
+                }
                 Some(Request::App(APP_CANCEL, _, _)) => {}
                 Some(Request::App(_, id, _)) => self.send(APP_ERROR, id, 16, BUSY.as_bytes())?,
             }
         }
         Ok(Interrupt::None)
+    }
+
+    /// Serves one `RESOURCES` request as the guest agent does, with the fake's resources.
+    fn resources(&mut self, request_id: u64, payload: &[u8], guest: &mut Guest) -> io::Result<()> {
+        const BLOCK_SIZE: u64 = 128 << 20;
+        let Ok(request) = decode_resources_request(payload) else {
+            return self.send(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes());
+        };
+        if request.online_cpus > guest.possible_cpus {
+            return self.send(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes());
+        }
+        if request.version == 2 {
+            if !request.memory_base.is_multiple_of(BLOCK_SIZE)
+                || !request.memory_size.is_multiple_of(BLOCK_SIZE)
+            {
+                return self.send(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes());
+            }
+            let Some(end) = request.memory_base.checked_add(request.memory_size) else {
+                return self.send(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes());
+            };
+            let (first, last) = (request.memory_base / BLOCK_SIZE, end / BLOCK_SIZE);
+            if request.memory_action.is_some() && first == 0 && last > 0 {
+                return self.send(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes());
+            }
+            match request.memory_action {
+                Some(ResourcesMemoryAction::Add) => {
+                    let mut added = 0_u64;
+                    for block in first..last {
+                        if guest.hotplugged_blocks.insert(block) {
+                            added += 1;
+                        }
+                    }
+                    let kib = added * (BLOCK_SIZE / 1024);
+                    guest.mem_total_kib = guest.mem_total_kib.saturating_add(kib);
+                    guest.mem_available_kib = guest.mem_available_kib.saturating_add(kib);
+                }
+                Some(ResourcesMemoryAction::Remove) => {
+                    let mut processed = 0_u64;
+                    for block in (first..last).rev() {
+                        if !guest.hotplugged_blocks.remove(&block) {
+                            let category = format!("resources-failed:{processed}");
+                            return self.send(APP_ERROR, request_id, 2, category.as_bytes());
+                        }
+                        processed += 1;
+                    }
+                    let kib = processed * (BLOCK_SIZE / 1024);
+                    guest.mem_total_kib = guest.mem_total_kib.saturating_sub(kib);
+                    guest.mem_available_kib = guest.mem_available_kib.saturating_sub(kib);
+                }
+                None => {}
+            }
+        }
+        if request.online_cpus != 0 {
+            guest.online_cpus = request.online_cpus;
+        }
+        let memory_block_size = (request.version == 2).then_some(BLOCK_SIZE);
+        let hotplugged_blocks_online =
+            (request.version == 2).then_some(guest.hotplugged_blocks.len() as u32);
+        let reply = encode_resources_reply(&ResourcesReply {
+            online_cpus: guest.online_cpus,
+            possible_cpus: guest.possible_cpus,
+            mem_total_kib: guest.mem_total_kib,
+            mem_available_kib: guest.mem_available_kib,
+            memory_block_size,
+            hotplugged_blocks_online,
+        });
+        self.send(APP_READY, request_id, 0, &reply)
     }
 
     /// Runs one workload. Returns `false` if the client disconnected and abandoned it.
@@ -2994,7 +3128,7 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                         Instant::now() + Duration::from_millis(argument.parse().unwrap_or(0));
                     let end = limit.map_or(wake, |limit| wake.min(limit));
                     while Instant::now() < end {
-                        match self.interrupt(request_id)? {
+                        match self.interrupt(request_id, guest)? {
                             Interrupt::None => thread::sleep(
                                 end.saturating_duration_since(Instant::now())
                                     .min(Duration::from_millis(5)),
@@ -3037,7 +3171,7 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                     } else if self.stdin_ended {
                         break;
                     } else {
-                        match self.interrupt(request_id)? {
+                        match self.interrupt(request_id, guest)? {
                             Interrupt::None => thread::sleep(Duration::from_millis(5)),
                             Interrupt::Cancel => {
                                 return self.exit(request_id, 137, v2::Outcome::Cancelled);

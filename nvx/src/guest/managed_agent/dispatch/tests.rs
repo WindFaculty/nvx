@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -342,6 +343,7 @@ fn fresh_session_refuses_root_requests_and_routes_capture_before_stopping() {
         (APP_EXEC, exec_payload(None)),
         (APP_MAPS, maps_payload(0, &[], None)),
         (APP_PING, Vec::new()),
+        (APP_RESOURCES, vec![1, 0, 0, 0, 1, 0, 0, 0]),
     ] {
         assert_eq!(
             harness.request(kind, &payload),
@@ -367,6 +369,274 @@ fn fresh_session_refuses_root_requests_and_routes_capture_before_stopping() {
     assert_eq!(system.spawn_calls, 0);
     assert!(system.kernel.calls().is_empty());
     assert!(system.diagnostics.is_empty());
+}
+
+#[test]
+fn resources_requests_change_online_cpus_through_dispatch() {
+    let temporary = tempfile::tempdir().unwrap();
+    let system = super::super::resources::tests::fixture(
+        temporary.path(),
+        "0-3",
+        "0-3",
+        &[(1, "1"), (2, "1"), (3, "1")],
+    );
+    let mut harness = Harness::with_system(system, 0);
+    let reply = harness.request(APP_RESOURCES, &[1, 0, 0, 0, 2, 0, 0, 0]);
+    let expected = [
+        &1u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &2u32.to_le_bytes(),
+        &4u32.to_le_bytes(),
+        &131_072u64.to_le_bytes(),
+        &65_536u64.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(reply, response(APP_READY, 42, 0, &expected));
+    assert_eq!(
+        super::super::resources::tests::online_state(temporary.path(), 1),
+        "1\n"
+    );
+    assert_eq!(
+        super::super::resources::tests::online_state(temporary.path(), 2),
+        "0\n"
+    );
+    assert_eq!(
+        super::super::resources::tests::online_state(temporary.path(), 3),
+        "0\n"
+    );
+    for payload in [
+        &[1u8, 0, 0, 0, 2][..],
+        &[1, 0, 0, 0, 9, 0, 0, 0],
+        &[2, 0, 0, 0, 2, 0, 0, 0],
+    ] {
+        assert_eq!(
+            harness.request(APP_RESOURCES, payload),
+            response(APP_ERROR, 42, Errno::EINVAL as i32, b"invalid-request")
+        );
+    }
+    assert!(harness.stop().diagnostics.is_empty());
+}
+
+#[test]
+fn version_two_resources_requests_change_memory_and_report_removal_failures_through_dispatch() {
+    let temporary = tempfile::tempdir().unwrap();
+    let system = super::super::resources::tests::fixture(
+        temporary.path(),
+        "0-7",
+        "0-2",
+        &[(1, "1"), (2, "1")],
+    );
+    super::super::resources::tests::memory_fixture(temporary.path(), &[(0, "online")]);
+    let mut harness = Harness::with_system(system, 0);
+    let request = |action: u8| {
+        [
+            &2u16.to_le_bytes()[..],
+            &0u16.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &0x8000_0000_u64.to_le_bytes(),
+            &0x0800_0000_u64.to_le_bytes(),
+            &[action, 0, 0, 0, 0, 0, 0, 0][..],
+        ]
+        .concat()
+    };
+    let expected = [
+        &2u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &3u32.to_le_bytes(),
+        &8u32.to_le_bytes(),
+        &131_072_u64.to_le_bytes(),
+        &65_536_u64.to_le_bytes(),
+        &0x0800_0000_u64.to_le_bytes(),
+        &1u32.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(
+        harness.request(APP_RESOURCES, &request(1)),
+        response(APP_READY, 42, 0, &expected)
+    );
+    fs::remove_file(
+        temporary
+            .path()
+            .join("sys/devices/system/memory/memory16/state"),
+    )
+    .unwrap();
+    assert_eq!(
+        harness.request(APP_RESOURCES, &request(2)),
+        response(APP_ERROR, 42, Errno::ENOENT as i32, b"resources-failed:0")
+    );
+    assert!(harness.stop().diagnostics.is_empty());
+}
+
+#[test]
+fn a_running_workload_serves_resources_requests_without_ending() -> TestResult {
+    if super::super::tests::isolate_process_test(
+        "NVX_RESOURCES_EXEC_TEST_CHILD",
+        "guest::managed_agent::dispatch::tests::a_running_workload_serves_resources_requests_without_ending",
+    ) {
+        return Ok(());
+    }
+    let _process = super::super::tests::PROCESS_TEST_LOCK.lock()?;
+    let temporary = tempfile::tempdir()?;
+    let mut system = super::super::resources::tests::fixture(
+        temporary.path(),
+        "0-3",
+        "0-3",
+        &[(1, "1"), (2, "1"), (3, "1")],
+    );
+    system.direct_starter = Some(super::super::seam::tests::start_as_privileged);
+    let mut harness = Harness::with_system(system, 0);
+    let started = std::time::Instant::now();
+    harness.send(
+        42,
+        APP_EXEC,
+        &workload_payload(&["/bin/sh", "-c", "exec sleep 30"], None)?,
+    );
+    let replies = harness.request_all(43, APP_RESOURCES, &[1, 0, 0, 0, 1, 0, 0, 0]);
+    let expected = [
+        &1u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &4u32.to_le_bytes(),
+        &131_072u64.to_le_bytes(),
+        &65_536u64.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(replies, vec![response(APP_READY, 43, 0, &expected)]);
+    assert_eq!(
+        super::super::resources::tests::online_state(temporary.path(), 1),
+        "0\n"
+    );
+    assert_eq!(
+        super::super::resources::tests::online_state(temporary.path(), 3),
+        "0\n"
+    );
+    assert_eq!(
+        harness.request_all(42, APP_CANCEL, &[]),
+        vec![response(APP_EXIT, 42, 128 + 9, b"cancelled")]
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(harness.stop().diagnostics.is_empty());
+    Ok(())
+}
+
+/// Starts a direct workload or service with simulated credentials, dropping the test's fake
+/// cgroup and namespace isolation, which an unprivileged test process cannot use.
+fn start_with_service_stub(
+    mut request: crate::guest::init::ExecRequest,
+) -> Result<crate::guest::init::Exec, crate::guest::init::StartFailure> {
+    if request.isolate {
+        request.isolate = false;
+    }
+    request.cgroup = None;
+    crate::guest::init::Exec::start_simulated(request, None)
+}
+
+#[test]
+fn a_running_workload_serves_service_requests_without_ending() -> TestResult {
+    if super::super::tests::isolate_process_test(
+        "NVX_SERVICE_EXEC_TEST_CHILD",
+        "guest::managed_agent::dispatch::tests::a_running_workload_serves_service_requests_without_ending",
+    ) {
+        return Ok(());
+    }
+    let _process = super::super::tests::PROCESS_TEST_LOCK.lock()?;
+    let (_temporary, mut system) = TestSystem::with_direct();
+    system.direct_starter = Some(start_with_service_stub);
+    let mut harness = Harness::with_system(system, 0);
+    harness.send(
+        42,
+        APP_EXEC,
+        &workload_payload(&["/bin/sh", "-c", "exec sleep 30"], None)?,
+    );
+    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[])?;
+    let replies = harness.request_all(43, APP_SERVICE, &start);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        (replies[0].kind, replies[0].request_id, replies[0].status),
+        (APP_READY, 43, 0)
+    );
+    let (op, reply) = crate::protocol::decode_service_reply(&replies[0].payload)?;
+    assert_eq!(op, crate::protocol::SERVICE_OP_START);
+    let crate::protocol::ServiceReplyPayload::State(state) = reply else {
+        panic!("the start reply is not a state");
+    };
+    assert!(matches!(
+        state.status,
+        crate::protocol::ServiceStatus::Running { .. }
+    ));
+    let listed = harness.request_all(44, APP_SERVICE, &crate::protocol::encode_service_list());
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let (op, reply) = crate::protocol::decode_service_reply(&listed[0].payload)?;
+    assert_eq!(op, crate::protocol::SERVICE_OP_LIST);
+    let crate::protocol::ServiceReplyPayload::List(entries) = reply else {
+        panic!("the list reply is not a list");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        entries[0].status,
+        crate::protocol::ServiceStatus::Running { .. }
+    ));
+    // The execution still runs until it is cancelled, and the service survived the request.
+    assert_eq!(
+        harness.request_all(42, APP_CANCEL, &[]),
+        vec![response(APP_EXIT, 42, 128 + 9, b"cancelled")]
+    );
+    // Stopping the service replies once it exited on SIGTERM.
+    let stop = crate::protocol::encode_service_stop("svc", 100)?;
+    let replies = harness.request_all(45, APP_SERVICE, &stop);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!((replies[0].kind, replies[0].request_id), (APP_READY, 45));
+    let (op, reply) = crate::protocol::decode_service_reply(&replies[0].payload)?;
+    assert_eq!(op, crate::protocol::SERVICE_OP_STOP);
+    let crate::protocol::ServiceReplyPayload::State(state) = reply else {
+        panic!("the stop reply is not a state");
+    };
+    assert!(matches!(
+        state.status,
+        crate::protocol::ServiceStatus::Exited { .. }
+    ));
+    assert!(harness.stop().diagnostics.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_capture_is_refused_while_a_service_runs() -> TestResult {
+    if super::super::tests::isolate_process_test(
+        "NVX_SERVICE_CAPTURE_TEST_CHILD",
+        "guest::managed_agent::dispatch::tests::a_capture_is_refused_while_a_service_runs",
+    ) {
+        return Ok(());
+    }
+    let _process = super::super::tests::PROCESS_TEST_LOCK.lock()?;
+    let (_temporary, mut system) = TestSystem::with_direct();
+    system.direct_starter = Some(start_with_service_stub);
+    let config = AgentConfig::for_test();
+    let mappings = HostMappings::announced(0);
+    let mut harness = Harness::spawn_with_capture(
+        system,
+        config,
+        mappings,
+        Some(crate::guest::init::Capture::fixture(false)),
+    );
+    harness.reset(1, 7);
+    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[])?;
+    let replies = harness.request_all(43, APP_SERVICE, &start);
+    assert_eq!(
+        (replies[0].kind, replies[0].request_id, replies[0].status),
+        (APP_READY, 43, 0)
+    );
+    assert_eq!(
+        harness.request(APP_CAPTURE, &[0]),
+        response(
+            APP_ERROR,
+            42,
+            Errno::EBUSY as i32,
+            crate::protocol::SERVICE_RUNNING.as_bytes()
+        )
+    );
+    let system = harness.stop();
+    assert!(system.diagnostics.is_empty());
+    Ok(())
 }
 
 #[test]

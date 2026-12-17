@@ -5,6 +5,7 @@ mod interrupt;
 mod log_claim;
 mod private;
 mod process;
+mod socket;
 mod spawn;
 
 use std::ffi::{OsStr, OsString, c_void};
@@ -53,6 +54,9 @@ pub(crate) use self::process::process_start_time;
 pub(crate) use self::process::{
     ProcessHandle, boot_id, host_id, monotonic_ns, open_process, own_bytes_read,
 };
+#[cfg(test)]
+pub(crate) use self::socket::leave_stale_socket;
+pub(crate) use self::socket::{UnixListener, UnixStream};
 pub(crate) use self::spawn::{LaunchedProcess, SpawnMode, spawn_with_stdio};
 
 /// Encodes `value` as a NUL-terminated UTF-16 string for Win32.

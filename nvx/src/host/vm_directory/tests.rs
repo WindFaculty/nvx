@@ -279,6 +279,13 @@ fn outputs_name_the_vm_directorys_files_and_endpoints() {
     assert_eq!(outputs.log, vm.path().join("openvmm.log"));
     assert_eq!(outputs.outcome, vm.path().join("outcome.json"));
     assert_eq!(outputs.console, None);
+    assert_eq!(outputs.management, None);
+    assert_eq!(outputs.vsock, None);
+    assert_eq!(
+        vm.management_socket(None),
+        vm.path().join("openvmm-mgmt.sock")
+    );
+    assert_eq!(vm.vsock_base(None), vm.path().join("vsock.sock"));
     let with_console = vm.outputs(true).unwrap();
     assert_eq!(
         (&with_console.log, &with_console.outcome),
@@ -322,6 +329,141 @@ fn the_endpoints_of_a_vm_directory_that_is_not_unicode_are_refused() {
             )
         );
     }
+}
+
+#[test]
+fn management_and_vsock_paths_fit_openvmms_unix_socket_rules() {
+    let ok = |path: &Path| {
+        let path = management_socket_text(path).unwrap();
+        assert!(path.len() < SOCKET_PATH_SIZE);
+    };
+    ok(Path::new("openvmm-mgmt.sock"));
+    ok(Path::new("vsock.sock"));
+    // The management socket is passed with --microvm-management, which has no delimiters.
+    ok(Path::new("/vm,one=two/openvmm-mgmt.sock"));
+    let long = PathBuf::from(format!("/{}", "d".repeat(100))).join("openvmm-mgmt.sock");
+    let error = management_socket_text(&long).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("108"), "{error}");
+    assert!(error.to_string().contains("management socket"), "{error}");
+    let error = vsock_base_text(&long.with_file_name("vsock.sock")).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("108"), "{error}");
+    assert!(
+        error.to_string().contains("virtio-vsock base path"),
+        "{error}"
+    );
+    // A virtio-vsock base path reserves room for the longest port suffix, `_4294967295`, so the
+    // listener path `<base>_<port>` stays shorter than 108 bytes including its terminating NUL.
+    let base = |len: usize| PathBuf::from("v".repeat(len));
+    assert!(vsock_base_text(&base(VSOCK_BASE_MAX)).is_ok());
+    let error = vsock_base_text(&base(VSOCK_BASE_MAX + 1)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("108"), "{error}");
+    assert!(error.to_string().contains("96"), "{error}");
+}
+
+#[test]
+fn socket_directory_names_are_short_and_unique_per_vm() {
+    let (_directory, first) = vm_dir();
+    let (_other_directory, second) = vm_dir();
+    let temporary = tempfile::tempdir().unwrap();
+    let sockets = temporary.path().join("sockets");
+    for vm in [&first, &second] {
+        let management = vm.management_socket(Some(&sockets));
+        let vsock = vm.vsock_base(Some(&sockets));
+        assert_eq!(management.parent(), Some(sockets.as_path()));
+        assert_eq!(vsock.parent(), Some(sockets.as_path()));
+        let name = management.file_name().unwrap().to_str().unwrap();
+        let id = name.strip_suffix(".m.sock").unwrap();
+        assert_eq!(id.len(), 16);
+        assert!(
+            id.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(
+            vsock.file_name().unwrap().to_str().unwrap(),
+            format!("{id}.v")
+        );
+        assert_eq!(management, vm.management_socket(Some(&sockets)));
+        let canonical = sockets.join(format!("{id}.m.sock"));
+        assert!(canonical.to_str().unwrap().len() < SOCKET_PATH_SIZE);
+    }
+    assert_ne!(
+        first.management_socket(Some(&sockets)).file_name(),
+        second.management_socket(Some(&sockets)).file_name()
+    );
+    assert_ne!(
+        first.vsock_base(Some(&sockets)).file_name(),
+        second.vsock_base(Some(&sockets)).file_name()
+    );
+}
+
+#[test]
+fn socket_directory_must_leave_room_for_the_short_socket_names() {
+    let directory = |len: usize| PathBuf::from("d".repeat(len));
+    let management_max =
+        SOCKET_PATH_SIZE - 1 - (SOCKET_ID_HEX_LEN + MANAGEMENT_SOCKET_SUFFIX.len()) - 1;
+    let vsock_max = VSOCK_BASE_MAX - (SOCKET_ID_HEX_LEN + VSOCK_SOCKET_SUFFIX.len()) - 1;
+    assert!(check_socket_directory(&directory(management_max), true, false).is_ok());
+    let error = check_socket_directory(&directory(management_max + 1), true, false).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("management socket"), "{error}");
+    assert!(error.to_string().contains("108"), "{error}");
+    assert!(
+        error.to_string().contains(&"d".repeat(management_max + 1)),
+        "{error}"
+    );
+    assert!(check_socket_directory(&directory(vsock_max), false, true).is_ok());
+    let error = check_socket_directory(&directory(vsock_max + 1), false, true).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(
+        error.to_string().contains("virtio-vsock base path"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("108"), "{error}");
+}
+
+#[test]
+fn creating_a_socket_directory_makes_it_when_absent_and_refuses_other_entries() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("nested").join("sockets");
+    create_socket_directory(&path).unwrap();
+    assert!(fs::metadata(&path).unwrap().is_dir());
+    create_socket_directory(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let file = temporary.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let error = create_socket_directory(&file).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert!(
+        error.to_string().contains("not a plain directory"),
+        "{error}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_socket_directory_inherits_its_parents_access_control_list() {
+    use crate::host::platform;
+
+    let temporary = tempfile::tempdir().unwrap();
+    platform::tests::set_access(temporary.path(), "D:(A;OICI;FA;;;WD)").unwrap();
+    let path = temporary.path().join("sockets");
+    create_socket_directory(&path).unwrap();
+    let access = platform::tests::access(&path).unwrap();
+    assert!(
+        !access.starts_with("D:P") && access.contains(";FA;;;WD)"),
+        "{access}"
+    );
 }
 
 #[test]

@@ -163,6 +163,8 @@ mod console {
             outcome: "outcome.json".into(),
             endpoint: "control".to_owned(),
             console,
+            management: None,
+            vsock: None,
         }
     }
 

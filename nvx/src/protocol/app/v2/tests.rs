@@ -14,15 +14,17 @@ const ID: u64 = 0x0102_0304_0506_0708;
 
 /// A frame of each kind, and one of each outcome of an execution, with the code of its kind, its
 /// status and its payload, as the protocol defines them, independently of the codec.
-const FRAMES: [(Frame<'static>, u8, i32, &[u8]); 23] = [
+const FRAMES: [(Frame<'static>, u8, i32, &[u8]); 25] = [
     (Frame::Ping, 0x01, 0, b""),
     (Frame::Exec(b"workload"), 0x02, 0, b"workload"),
     (Frame::Stop, 0x03, 0, b""),
     (Frame::Cancel, 0x04, 0, b""),
     (Frame::Maps(b"table"), 0x06, 0, b"table"),
     (Frame::Capture(&[1]), 0x07, 0, &[1]),
+    (Frame::Resources(b"resources"), 0x08, 0, b"resources"),
     (Frame::Stdin(b"input"), 0x09, 0, b"input"),
     (Frame::StdinEnd, 0x0a, 0, b""),
+    (Frame::Service(b"service"), 0x0b, 0, b"service"),
     (ready(2, b""), 0x81, 0, &[2]),
     (ready(2, &[0]), 0x81, 0, &[2, 0]),
     (Frame::Stdout(b"output"), 0x82, 0, b"output"),
@@ -175,7 +177,7 @@ fn malformed_frames_are_refused() {
         "the control peer sent a frame of another protocol than NVXC version 2"
     );
     // Unknown kinds, version 1's FEATURES and the retired activate request among them.
-    for kind in [0x00, 0x05, 0x08, 0x0b, 0x80, 0x88, 0xfe] {
+    for kind in [0x00, 0x05, 0x0c, 0x80, 0x88, 0xfe] {
         assert!(Frame::decode(&wire(kind, 0, &[])).is_err(), "{kind:#x}");
     }
     let mut zero = wire(0x01, 0, &[]);

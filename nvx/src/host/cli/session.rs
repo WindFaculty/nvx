@@ -791,6 +791,8 @@ impl Session {
                     write(true, &data)
                 }
                 Ok(ExecEvent::StdinAcknowledged(_)) => Ok(()),
+                Ok(ExecEvent::Resources(_)) => Ok(()),
+                Ok(ExecEvent::Service(_)) => Ok(()),
                 Ok(ExecEvent::Exit { outcome, status }) => {
                     return Ok(ExecResult {
                         returncode: status,

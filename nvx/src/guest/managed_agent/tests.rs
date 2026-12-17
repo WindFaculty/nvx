@@ -18,6 +18,7 @@ impl AgentConfig {
         Self {
             uid: c"1000".to_owned(),
             gid: c"1000".to_owned(),
+            root_workload: false,
             user: c"workload".to_owned(),
             home: c"/home/workload".to_owned(),
             restored_proxy: None,
@@ -41,6 +42,31 @@ fn a_layered_cold_boot_takes_only_the_clis_workload_identity() {
         assert_eq!(config.gid.as_bytes(), b"1001");
         assert_eq!(config.user.as_c_str(), c"workload");
         assert_eq!(config.home.as_c_str(), c"/home/workload");
+    }
+}
+
+#[test]
+fn a_layered_root_workload_needs_the_root_token_beside_zero_zero() {
+    let config = AgentConfig::layered(
+        b"nvx_identity=0:0 nvx_workload_root=1",
+        c"root".to_owned(),
+        c"/root".to_owned(),
+    )
+    .unwrap();
+    assert_eq!(config.uid.as_bytes(), b"0");
+    assert!(config.root_workload);
+    for command_line in [
+        b"nvx_identity=0:0".as_slice(),
+        b"nvx_identity=0:1000 nvx_workload_root=1".as_slice(),
+        b"nvx_identity=1000:1000 nvx_workload_root=1".as_slice(),
+        b"nvx_identity=0:0 nvx_workload_root=0".as_slice(),
+        b"nvx_identity=0:0 nvx_workload_root=1 nvx_workload_root=1".as_slice(),
+    ] {
+        assert_eq!(
+            AgentConfig::layered(command_line, c"root".to_owned(), c"/root".to_owned()).err(),
+            Some(Errno::EINVAL),
+            "{command_line:?}"
+        );
     }
 }
 

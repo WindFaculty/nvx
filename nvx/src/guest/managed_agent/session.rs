@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
@@ -42,8 +43,8 @@ pub(crate) struct Session<'r> {
 struct Control<'r> {
     descriptor: FileDescriptor,
     runtime: Option<RefCell<&'r mut Runtime>>,
-    leader: Cell<u32>,
-    status: Cell<Option<(u32, ExitStatus)>>,
+    /// Child statuses collected while reading or writing control records, in order.
+    statuses: RefCell<VecDeque<(u32, ExitStatus)>>,
     outcome: RefCell<Result<bool, String>>,
     /// Bounds partial I/O until the restored activation's Ready has been written.
     deadline: Cell<Option<Instant>>,
@@ -68,10 +69,7 @@ impl Control<'_> {
 
     fn service_leader(&self) -> Result<(), Errno> {
         if self.service(|id, status| {
-            // Keep the first leader status across partial I/O, not unrelated orphans.
-            if id == self.leader.get() && self.status.get().is_none() {
-                self.status.set(Some((id, status)));
-            }
+            self.statuses.borrow_mut().push_back((id, status));
         })? {
             return Err(Errno::ECANCELED);
         }
@@ -283,8 +281,7 @@ impl<'r> Session<'r> {
             connection: GuestConnection::new(Control {
                 descriptor,
                 runtime: runtime.map(RefCell::new),
-                leader: Cell::new(0),
-                status: Cell::new(None),
+                statuses: RefCell::new(VecDeque::new()),
                 outcome: RefCell::new(Ok(false)),
                 deadline: Cell::new(None),
                 queue: RefCell::new(Vec::new()),
@@ -565,20 +562,14 @@ impl<'r> Session<'r> {
         Ok(session)
     }
 
-    /// Registers the newly launched leader before any control I/O can collect it.
-    pub(crate) fn watch(&self, id: u32) {
-        self.connection.get_ref().leader.set(id);
-        self.connection.get_ref().status.set(None);
-    }
-
     /// Takes a status collected while a control record was being read or written.
     pub(crate) fn take_status(&self) -> Option<(u32, ExitStatus)> {
-        self.connection.get_ref().status.take()
+        self.connection.get_ref().statuses.borrow_mut().pop_front()
     }
 
     /// Collects in the caller's existing position, after handing over any earlier status.
     pub(crate) fn collect(&self, mut observed: impl FnMut(u32, ExitStatus)) -> Result<(), Errno> {
-        if let Some((id, status)) = self.take_status() {
+        while let Some((id, status)) = self.take_status() {
             observed(id, status);
         }
         if self.connection.get_ref().service(observed)? {

@@ -210,6 +210,591 @@ fn capture_requests_refuse_unknown_or_mis_sized_flags() {
     }
 }
 
+/// The resources request and reply payloads are little-endian, versioned, and flag-free: a
+/// request is the version, zero flags, and the online CPUs, and a reply adds the possible CPUs
+/// and the total and available memory. Version 2 adds a memory range and action to the request,
+/// and the memory block size and hotplugged block count to the reply.
+#[cfg(all(feature = "agent", feature = "testing"))]
+#[test]
+fn resources_payloads_round_trip_their_versioned_fields() {
+    for online_cpus in [0, 1, u32::MAX] {
+        let payload = app::encode_resources_request(online_cpus);
+        assert_eq!(
+            payload.as_slice(),
+            [
+                &1u16.to_le_bytes()[..],
+                &0u16.to_le_bytes(),
+                &online_cpus.to_le_bytes()
+            ]
+            .concat()
+        );
+        let request = app::decode_resources_request(&payload).unwrap();
+        assert_eq!(request.version, 1);
+        assert_eq!(request.online_cpus, online_cpus);
+        assert_eq!(request.memory_action, None);
+    }
+    for (base, size, action, code) in [
+        (0u64, 0u64, app::ResourcesMemoryAction::Add, 1),
+        (
+            0x8000_0000,
+            0x0800_0000,
+            app::ResourcesMemoryAction::Remove,
+            2,
+        ),
+        (u64::MAX, u64::MAX, app::ResourcesMemoryAction::Remove, 2),
+    ] {
+        let payload = app::encode_resources_request_v2(3, base, size, action);
+        assert_eq!(
+            payload.as_slice(),
+            [
+                &2u16.to_le_bytes()[..],
+                &0u16.to_le_bytes(),
+                &3u32.to_le_bytes(),
+                &base.to_le_bytes(),
+                &size.to_le_bytes(),
+                &[code, 0, 0, 0, 0, 0, 0, 0][..],
+            ]
+            .concat()
+        );
+        let request = app::decode_resources_request(&payload).unwrap();
+        assert_eq!(request.version, 2);
+        assert_eq!(request.online_cpus, 3);
+        assert_eq!(request.memory_base, base);
+        assert_eq!(request.memory_size, size);
+        assert_eq!(request.memory_action, Some(action));
+    }
+    // Version 2's action 0 asks for no memory change.
+    let mut payload = app::encode_resources_request_v2(2, 0, 0, app::ResourcesMemoryAction::Add);
+    payload[24] = 0;
+    let request = app::decode_resources_request(&payload).unwrap();
+    assert_eq!((request.version, request.online_cpus), (2, 2));
+    assert_eq!(request.memory_action, None);
+
+    for reply in [
+        app::ResourcesReply {
+            online_cpus: 0,
+            possible_cpus: 0,
+            mem_total_kib: 0,
+            mem_available_kib: 0,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        },
+        app::ResourcesReply {
+            online_cpus: 1,
+            possible_cpus: u32::MAX,
+            mem_total_kib: 1,
+            mem_available_kib: u64::MAX,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        },
+        app::ResourcesReply {
+            online_cpus: u32::MAX,
+            possible_cpus: u32::MAX,
+            mem_total_kib: u64::MAX,
+            mem_available_kib: u64::MAX,
+            memory_block_size: Some(0x0800_0000),
+            hotplugged_blocks_online: Some(7),
+        },
+    ] {
+        let payload = app::encode_resources_reply(&reply);
+        let memory = reply.memory_block_size.zip(reply.hotplugged_blocks_online);
+        let version = if memory.is_some() { 2u16 } else { 1u16 };
+        let mut expected = [
+            &version.to_le_bytes()[..],
+            &0u16.to_le_bytes(),
+            &reply.online_cpus.to_le_bytes(),
+            &reply.possible_cpus.to_le_bytes(),
+            &reply.mem_total_kib.to_le_bytes(),
+            &reply.mem_available_kib.to_le_bytes(),
+        ]
+        .concat();
+        if let Some((block_size, blocks)) = memory {
+            expected.extend_from_slice(&block_size.to_le_bytes());
+            expected.extend_from_slice(&blocks.to_le_bytes());
+        }
+        assert_eq!(payload, expected);
+        assert_eq!(app::decode_resources_reply(&payload).unwrap(), reply);
+    }
+}
+
+/// Resources payloads of another length or version, or with nonzero flags, are refused.
+#[cfg(all(feature = "agent", feature = "testing"))]
+#[test]
+fn resources_payloads_refuse_malformed_headers_and_lengths() {
+    let request = app::encode_resources_request(3);
+    let reply = app::encode_resources_reply(&app::ResourcesReply {
+        online_cpus: 3,
+        possible_cpus: 8,
+        mem_total_kib: 131_072,
+        mem_available_kib: 65_536,
+        memory_block_size: None,
+        hotplugged_blocks_online: None,
+    });
+    for length in 0..request.len() {
+        assert!(
+            app::decode_resources_request(&request[..length]).is_err(),
+            "{length}"
+        );
+        let mut longer = request.to_vec();
+        longer.extend_from_slice(&[0; 1]);
+        assert!(app::decode_resources_request(&longer).is_err());
+    }
+    for length in 0..reply.len() {
+        assert!(
+            app::decode_resources_reply(&reply[..length]).is_err(),
+            "{length}"
+        );
+    }
+    let mut longer = reply.to_vec();
+    longer.push(0);
+    assert!(app::decode_resources_reply(&longer).is_err());
+    assert!(app::decode_resources_request(&reply).is_err());
+    assert!(app::decode_resources_reply(&request).is_err());
+    for version in [0u16, 2, u16::MAX] {
+        let mut changed = request;
+        changed[..2].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            app::decode_resources_request(&changed).is_err(),
+            "{version}"
+        );
+        let mut changed = reply.clone();
+        changed[..2].copy_from_slice(&version.to_le_bytes());
+        assert!(app::decode_resources_reply(&changed).is_err(), "{version}");
+    }
+    for flags in [1u16, 0x100, u16::MAX] {
+        let mut changed = request;
+        changed[2..4].copy_from_slice(&flags.to_le_bytes());
+        assert!(app::decode_resources_request(&changed).is_err(), "{flags}");
+        let mut changed = reply.clone();
+        changed[2..4].copy_from_slice(&flags.to_le_bytes());
+        assert!(app::decode_resources_reply(&changed).is_err(), "{flags}");
+    }
+
+    // The version 2 request's reserved bytes and unknown actions are refused, as are a version 2
+    // reply of version 1's length and a version 1 reply of version 2's length.
+    let request = app::encode_resources_request_v2(
+        1,
+        0x8000_0000,
+        0x0800_0000,
+        app::ResourcesMemoryAction::Add,
+    );
+    for reserved in [25, 26, 27, 28, 29, 30, 31] {
+        let mut changed = request;
+        changed[reserved] = 1;
+        assert!(
+            app::decode_resources_request(&changed).is_err(),
+            "{reserved}"
+        );
+    }
+    for action in [3u8, 0xff] {
+        let mut changed = request;
+        changed[24] = action;
+        assert!(app::decode_resources_request(&changed).is_err(), "{action}");
+    }
+    let mut short_v2 = request.to_vec();
+    short_v2.truncate(8);
+    short_v2[..2].copy_from_slice(&2u16.to_le_bytes());
+    assert!(app::decode_resources_request(&short_v2).is_err());
+    let v1_reply = app::encode_resources_reply(&app::ResourcesReply {
+        online_cpus: 3,
+        possible_cpus: 8,
+        mem_total_kib: 1,
+        mem_available_kib: 1,
+        memory_block_size: None,
+        hotplugged_blocks_online: None,
+    });
+    let mut v2_reply = v1_reply.clone();
+    v2_reply[..2].copy_from_slice(&2u16.to_le_bytes());
+    v2_reply.extend_from_slice(&[0; 12]);
+    let mut v1_long = v1_reply;
+    v1_long.extend_from_slice(&[0; 12]);
+    assert!(app::decode_resources_reply(&v2_reply).is_ok());
+    assert!(app::decode_resources_reply(&v1_long).is_err());
+}
+
+/// The service request and reply payloads are little-endian and versioned: request op 1 starts a
+/// service, 2 stops it, 3 lists services, and 4 reads its log; replies echo the op and carry one
+/// state, a list, or a log chunk.
+#[cfg(all(feature = "agent", feature = "testing"))]
+#[test]
+fn service_payloads_round_trip_their_versioned_operations() {
+    let env = vec![
+        ("LANG".to_owned(), "C".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ];
+    let start = app::encode_service_start("x11", "exec xvfb", Some("/tmp"), &env).unwrap();
+    let expected_start = [
+        &1u16.to_le_bytes()[..],
+        &1u16.to_le_bytes(),
+        &3u32.to_le_bytes(),
+        b"x11",
+        &9u32.to_le_bytes(),
+        b"exec xvfb",
+        &4u32.to_le_bytes(),
+        b"/tmp",
+        &2u16.to_le_bytes(),
+        &4u32.to_le_bytes(),
+        b"LANG",
+        &1u32.to_le_bytes(),
+        b"C",
+        &5u32.to_le_bytes(),
+        b"EMPTY",
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(start, expected_start);
+    assert_eq!(
+        app::decode_service_request(&start).unwrap(),
+        app::ServiceRequestPayload::Start {
+            name: "x11".to_owned(),
+            command: "exec xvfb".to_owned(),
+            cwd: Some("/tmp".to_owned()),
+            env: env.clone(),
+        }
+    );
+    let without_cwd = app::encode_service_start("svc", "true", None, &[]).unwrap();
+    assert_eq!(
+        app::decode_service_request(&without_cwd).unwrap(),
+        app::ServiceRequestPayload::Start {
+            name: "svc".to_owned(),
+            command: "true".to_owned(),
+            cwd: None,
+            env: Vec::new(),
+        }
+    );
+
+    let stop = app::encode_service_stop("x11", 250).unwrap();
+    assert_eq!(
+        stop,
+        [
+            &1u16.to_le_bytes()[..],
+            &2u16.to_le_bytes(),
+            &3u32.to_le_bytes(),
+            b"x11",
+            &250u32.to_le_bytes(),
+        ]
+        .concat()
+    );
+    assert_eq!(
+        app::decode_service_request(&stop).unwrap(),
+        app::ServiceRequestPayload::Stop {
+            name: "x11".to_owned(),
+            grace_ms: 250,
+        }
+    );
+    let list = app::encode_service_list();
+    assert_eq!(list.as_slice(), [1, 0, 3, 0]);
+    assert_eq!(
+        app::decode_service_request(&list).unwrap(),
+        app::ServiceRequestPayload::List
+    );
+    let log = app::encode_service_log("x11", 4096).unwrap();
+    assert_eq!(
+        log,
+        [
+            &1u16.to_le_bytes()[..],
+            &4u16.to_le_bytes(),
+            &3u32.to_le_bytes(),
+            b"x11",
+            &4096u32.to_le_bytes(),
+        ]
+        .concat()
+    );
+    assert_eq!(
+        app::decode_service_request(&log).unwrap(),
+        app::ServiceRequestPayload::Log {
+            name: "x11".to_owned(),
+            max_bytes: 4096,
+        }
+    );
+
+    let running = app::ServiceEntry {
+        name: "x11".to_owned(),
+        status: app::ServiceStatus::Running {
+            pid: 42,
+            started_at_ms: 1234,
+        },
+    };
+    let running_reply = app::encode_service_reply(
+        app::SERVICE_OP_START,
+        &app::ServiceReplyPayload::State(running.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        app::decode_service_reply(&running_reply).unwrap(),
+        (
+            app::SERVICE_OP_START,
+            app::ServiceReplyPayload::State(running)
+        )
+    );
+    let exited = app::ServiceEntry {
+        name: "x11".to_owned(),
+        status: app::ServiceStatus::Exited {
+            exit_code: Some(7),
+            signal: None,
+        },
+    };
+    let exited_reply = app::encode_service_reply(
+        app::SERVICE_OP_STOP,
+        &app::ServiceReplyPayload::State(exited.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        app::decode_service_reply(&exited_reply).unwrap(),
+        (
+            app::SERVICE_OP_STOP,
+            app::ServiceReplyPayload::State(exited)
+        )
+    );
+    let signalled = app::ServiceEntry {
+        name: "x11".to_owned(),
+        status: app::ServiceStatus::Exited {
+            exit_code: None,
+            signal: Some(9),
+        },
+    };
+    let signalled_reply = app::encode_service_reply(
+        app::SERVICE_OP_STOP,
+        &app::ServiceReplyPayload::State(signalled.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        app::decode_service_reply(&signalled_reply).unwrap(),
+        (
+            app::SERVICE_OP_STOP,
+            app::ServiceReplyPayload::State(signalled)
+        )
+    );
+    let entries = vec![
+        app::ServiceEntry {
+            name: "a".to_owned(),
+            status: app::ServiceStatus::Running {
+                pid: 7,
+                started_at_ms: 99,
+            },
+        },
+        app::ServiceEntry {
+            name: "b-2".to_owned(),
+            status: app::ServiceStatus::Exited {
+                exit_code: None,
+                signal: Some(15),
+            },
+        },
+    ];
+    let list_reply = app::encode_service_reply(
+        app::SERVICE_OP_LIST,
+        &app::ServiceReplyPayload::List(entries.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        app::decode_service_reply(&list_reply).unwrap(),
+        (
+            app::SERVICE_OP_LIST,
+            app::ServiceReplyPayload::List(entries)
+        )
+    );
+    for (total_len, offset, bytes) in [
+        (0u32, 0u32, Vec::new()),
+        (5, 0, b"hello".to_vec()),
+        (5, 2, b"llo".to_vec()),
+        (5, 4, b"o".to_vec()),
+    ] {
+        let chunk = app::ServiceReplyPayload::Log {
+            total_len,
+            offset,
+            bytes,
+        };
+        let encoded = app::encode_service_reply(app::SERVICE_OP_LOG, &chunk).unwrap();
+        assert_eq!(
+            app::decode_service_reply(&encoded).unwrap(),
+            (app::SERVICE_OP_LOG, chunk)
+        );
+    }
+    assert_eq!(app::SERVICE_MAX_LOG_BYTES, 1024 * 1024);
+    assert_eq!(
+        app::SERVICE_MAX_LOG_CHUNK,
+        OUTER_MAX_PAYLOAD - APP_HEADER_LEN - 12
+    );
+}
+
+/// Service payloads refuse malformed lengths, names, fields, operations, and states without
+/// panicking.
+#[cfg(all(feature = "agent", feature = "testing"))]
+#[test]
+fn service_payloads_refuse_malformed_fields() {
+    let valid_start = app::encode_service_start("svc", "true", Some("/tmp"), &[]).unwrap();
+    for length in 0..valid_start.len() {
+        assert!(
+            app::decode_service_request(&valid_start[..length]).is_err(),
+            "{length}"
+        );
+    }
+    let mut trailing = valid_start.clone();
+    trailing.push(0);
+    assert!(app::decode_service_request(&trailing).is_err());
+    for version in [0u16, 2, u16::MAX] {
+        let mut changed = valid_start.clone();
+        changed[..2].copy_from_slice(&version.to_le_bytes());
+        assert!(app::decode_service_request(&changed).is_err(), "{version}");
+    }
+    for op in [0u16, 5, u16::MAX] {
+        let mut changed = valid_start.clone();
+        changed[2..4].copy_from_slice(&op.to_le_bytes());
+        assert!(app::decode_service_request(&changed).is_err(), "{op}");
+    }
+    for name in ["", "UPPER", "under_score", "slash/name", &"a".repeat(33)] {
+        assert!(
+            app::encode_service_start(name, "true", None, &[]).is_err(),
+            "{name:?}"
+        );
+    }
+    assert!(app::encode_service_start("svc", "", None, &[]).is_err());
+    assert!(app::encode_service_start("svc", "a\0b", None, &[]).is_err());
+    assert!(app::encode_service_start("svc", &"x".repeat(4097), None, &[]).is_err());
+    assert!(app::encode_service_start("svc", "true", Some("tmp"), &[]).is_err());
+    assert!(
+        app::encode_service_start("svc", "true", Some(&format!("/{}", "x".repeat(4096))), &[])
+            .is_err()
+    );
+    let too_many: Vec<_> = (0..65)
+        .map(|index| (format!("V{index}"), String::new()))
+        .collect();
+    assert!(app::encode_service_start("svc", "true", None, &too_many).is_err());
+    for env in [
+        vec![(String::new(), "1".to_owned())],
+        vec![("A=B".to_owned(), "1".to_owned())],
+        vec![("A".to_owned(), "x\0y".to_owned())],
+        vec![
+            ("A".to_owned(), "1".to_owned()),
+            ("A".to_owned(), "2".to_owned()),
+        ],
+    ] {
+        assert!(
+            app::encode_service_start("svc", "true", None, &env).is_err(),
+            "{env:?}"
+        );
+    }
+    // The decoder refuses a relative working directory and malformed environment entries that a
+    // host could encode by hand.
+    let mut relative_cwd = valid_start.clone();
+    let cwd_at = relative_cwd.iter().position(|&byte| byte == b'/').unwrap();
+    relative_cwd[cwd_at] = b't';
+    assert!(app::decode_service_request(&relative_cwd).is_err());
+    let mut duplicate_env = app::encode_service_start(
+        "svc",
+        "true",
+        None,
+        &[
+            ("A".to_owned(), "1".to_owned()),
+            ("B".to_owned(), "2".to_owned()),
+        ],
+    )
+    .unwrap();
+    let second_key = duplicate_env.len() - (4 + 4 + 1 + 4 + 1);
+    duplicate_env[second_key + 4] = b'A';
+    assert!(app::decode_service_request(&duplicate_env).is_err());
+    let mut bad_key =
+        app::encode_service_start("svc", "true", None, &[("A".to_owned(), "1".to_owned())])
+            .unwrap();
+    let key_at = bad_key.len() - (4 + 1 + 4 + 1);
+    bad_key[key_at + 4] = b'=';
+    assert!(app::decode_service_request(&bad_key).is_err());
+
+    assert!(app::encode_service_stop("svc", 0).is_ok());
+    assert!(app::encode_service_stop("Bad", 0).is_err());
+    assert!(app::encode_service_log("svc", app::SERVICE_MAX_LOG_BYTES).is_ok());
+    assert!(app::encode_service_log("svc", app::SERVICE_MAX_LOG_BYTES + 1).is_err());
+    assert!(app::encode_service_log("Bad", 0).is_err());
+
+    // Replies refuse unknown operations, mismatched operations, malformed states, and invalid log
+    // chunks.
+    let running = app::ServiceEntry {
+        name: "svc".to_owned(),
+        status: app::ServiceStatus::Running {
+            pid: 1,
+            started_at_ms: 0,
+        },
+    };
+    let valid_reply = app::encode_service_reply(
+        app::SERVICE_OP_START,
+        &app::ServiceReplyPayload::State(running.clone()),
+    )
+    .unwrap();
+    for length in 0..valid_reply.len() {
+        assert!(app::decode_service_reply(&valid_reply[..length]).is_err());
+    }
+    let mut trailing = valid_reply.clone();
+    trailing.push(0);
+    assert!(app::decode_service_reply(&trailing).is_err());
+    for op in [0u16, 5, u16::MAX] {
+        let mut changed = valid_reply.clone();
+        changed[2..4].copy_from_slice(&op.to_le_bytes());
+        assert!(app::decode_service_reply(&changed).is_err(), "{op}");
+    }
+    for entry in [
+        app::ServiceEntry {
+            name: "Bad".to_owned(),
+            status: app::ServiceStatus::Running {
+                pid: 1,
+                started_at_ms: 0,
+            },
+        },
+        app::ServiceEntry {
+            name: "svc".to_owned(),
+            status: app::ServiceStatus::Running {
+                pid: 0,
+                started_at_ms: 0,
+            },
+        },
+        app::ServiceEntry {
+            name: "svc".to_owned(),
+            status: app::ServiceStatus::Exited {
+                exit_code: Some(1),
+                signal: Some(9),
+            },
+        },
+        app::ServiceEntry {
+            name: "svc".to_owned(),
+            status: app::ServiceStatus::Exited {
+                exit_code: None,
+                signal: Some(65),
+            },
+        },
+    ] {
+        assert!(
+            app::encode_service_reply(
+                app::SERVICE_OP_START,
+                &app::ServiceReplyPayload::State(entry)
+            )
+            .is_err()
+        );
+    }
+    for (total_len, offset, bytes) in [
+        (5u32, 5u32, b"x".to_vec()),
+        (5, 0, Vec::new()),
+        (0, 0, b"x".to_vec()),
+        (1, 0, b"xx".to_vec()),
+        (app::SERVICE_MAX_LOG_BYTES + 1, 0, b"x".to_vec()),
+    ] {
+        let chunk = app::ServiceReplyPayload::Log {
+            total_len,
+            offset,
+            bytes,
+        };
+        assert!(app::encode_service_reply(app::SERVICE_OP_LOG, &chunk).is_err());
+    }
+    // Every byte of an 8-byte header with unknown flags or names never panics the decoders.
+    for byte in 0u8..=255 {
+        let arbitrary = [byte; 16];
+        let _ = app::decode_service_request(&arbitrary);
+        let _ = app::decode_service_reply(&arbitrary);
+    }
+    assert!(app::valid_service_name(b"a-0"));
+    for invalid in [b"".as_slice(), b"A", b"a_b", b"a/b", b"a b"] {
+        assert!(!app::valid_service_name(invalid));
+    }
+}
+
 #[cfg(all(
     feature = "cli",
     feature = "guest",
@@ -887,13 +1472,50 @@ fn record_definitions_keep_their_wire_values() {
     assert_eq!(APP_STOP, 3);
     assert_eq!(APP_CANCEL, 4);
     assert_eq!(APP_MAPS, 6);
+    assert_eq!(APP_RESOURCES, 8);
+    assert_eq!(APP_SERVICE, 11);
+    assert_eq!(app::SERVICE_EXISTS, "service-exists");
+    assert_eq!(app::SERVICE_LIMIT, "service-limit");
+    assert_eq!(app::SERVICE_NOT_FOUND, "service-not-found");
+    assert_eq!(app::SERVICE_FAILED, "service-failed");
+    assert_eq!(app::SERVICE_RUNNING, "service-running");
+    assert_eq!(app::SERVICE_DEFAULT_GRACE_MS, 5_000);
     assert_eq!(APP_READY, 0x81);
     assert_eq!(APP_STDOUT, 0x82);
     assert_eq!(APP_STDERR, 0x83);
     #[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
     assert_eq!((APP_CAPTURE, APP_EXIT), (7, 0x84));
+    #[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(RESOURCES_FAILED, "resources-failed");
     assert_eq!(APP_STOPPED, 0x85);
     assert_eq!(APP_ERROR, 0xff);
+    let mut kinds = vec![
+        APP_PING,
+        APP_EXEC,
+        APP_STOP,
+        APP_CANCEL,
+        APP_MAPS,
+        0x07,
+        APP_RESOURCES,
+        APP_SERVICE,
+        0x09,
+        0x0a,
+        APP_READY,
+        APP_STDOUT,
+        APP_STDERR,
+        0x84,
+        APP_STOPPED,
+        0x86,
+        0x87,
+        APP_ERROR,
+    ];
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(
+        kinds.len(),
+        18,
+        "service kind must not collide with another kind"
+    );
 }
 
 #[cfg(any(
@@ -1576,6 +2198,7 @@ proptest! {
         let _ = decode_guest_exec_payload(&payload);
         let _ = decode_maps_payload(&payload);
         let _ = decode_guest_maps_payload(&payload);
+        let _ = app::decode_service_request(&payload);
     }
 
     /// Whatever bytes the host's `EXEC` decoder accepts, the guest's accepts with the same

@@ -1,10 +1,13 @@
 use std::thread;
 use std::time::Instant;
 
+use crate::host::session::ServiceReply;
 use crate::host::session::{ControlSession, ExecEvent, SessionError};
 use crate::protocol::v2::Outcome;
 use crate::protocol::{
-    CAPABILITY_LEN, HostMap, Workload, WorkloadEnvironment, encode_exec_payload,
+    CAPABILITY_LEN, HostMap, SERVICE_OP_LIST, SERVICE_OP_LOG, SERVICE_OP_START, SERVICE_OP_STOP,
+    Workload, WorkloadEnvironment, encode_exec_payload, encode_service_list, encode_service_log,
+    encode_service_start, encode_service_stop,
 };
 
 use super::super::AgentConfig;
@@ -41,6 +44,8 @@ fn run_exec_with(
             ExecEvent::Stdout(bytes) => stdout.extend(bytes),
             ExecEvent::Stderr(bytes) => stderr.extend(bytes),
             ExecEvent::Acknowledged(_) => {}
+            ExecEvent::Resources(_) => {}
+            ExecEvent::Service(_) => {}
             event @ (ExecEvent::Exit { .. } | ExecEvent::Rejected { .. }) => {
                 return (stdout, stderr, event);
             }
@@ -53,6 +58,16 @@ fn run_exec(
     workload: &Workload<'_>,
 ) -> (Vec<u8>, Vec<u8>, ExecEvent) {
     run_exec_with(session, 1, workload, &[])
+}
+
+fn start_loopback(
+    mut request: crate::guest::init::ExecRequest,
+) -> Result<crate::guest::init::Exec, crate::guest::init::StartFailure> {
+    if request.isolate {
+        request.isolate = false;
+    }
+    request.cgroup = None;
+    crate::guest::init::Exec::start_simulated(request, None)
 }
 
 #[test]
@@ -68,7 +83,7 @@ fn control_session_broker_and_real_agent_loop_back() {
     system.paths.hostfs_dir = temporary.path().join("hostfs");
     std::fs::create_dir_all(system.paths.hostfs_dir.join("root/0/source")).unwrap();
     // The workloads use the plain-process core with simulated credential calls.
-    system.direct_starter = Some(start_as_privileged);
+    system.direct_starter = Some(start_loopback);
     let target = temporary.path().canonicalize().unwrap().join("mapped");
     let (broker_guest, agent) = UnixStream::pair().unwrap();
     let agent_descriptor = FileDescriptor::from_owned(agent.into());
@@ -77,6 +92,7 @@ fn control_session_broker_and_real_agent_loop_back() {
         let config = AgentConfig {
             uid: c"1000".to_owned(),
             gid: c"1000".to_owned(),
+            root_workload: false,
             user: c"workload".to_owned(),
             home: c"/".to_owned(),
             restored_proxy: None,
@@ -189,6 +205,94 @@ fn control_session_broker_and_real_agent_loop_back() {
             status: 128 + sys::Signal::SIGKILL as i32
         }
     );
+
+    // Service requests are served while an execution runs without ending it.
+    let service_exec = 6;
+    session
+        .start_exec(
+            service_exec,
+            &encode_exec_payload(&workload("exec sleep 30", 0)).unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    let start = encode_service_start("svc", "sleep 30", None, &[]).unwrap();
+    session
+        .request_service(SERVICE_OP_START, &start, None, deadline())
+        .unwrap();
+    loop {
+        match session
+            .next_exec_event(service_exec, Some(deadline()))
+            .unwrap()
+        {
+            ExecEvent::Service(Ok(ServiceReply::State(state))) => {
+                assert!(state.running);
+                assert!(state.pid.is_some());
+                break;
+            }
+            ExecEvent::Stdout(_) | ExecEvent::Stderr(_) | ExecEvent::Acknowledged(_) => {}
+            event => panic!("unexpected service event: {event:?}"),
+        }
+    }
+    session
+        .request_service(SERVICE_OP_LIST, &encode_service_list(), None, deadline())
+        .unwrap();
+    loop {
+        match session
+            .next_exec_event(service_exec, Some(deadline()))
+            .unwrap()
+        {
+            ExecEvent::Service(Ok(ServiceReply::States(entries))) => {
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].running);
+                assert_eq!(entries[0].name, "svc");
+                break;
+            }
+            ExecEvent::Stdout(_) | ExecEvent::Stderr(_) | ExecEvent::Acknowledged(_) => {}
+            event => panic!("unexpected service event: {event:?}"),
+        }
+    }
+    let log = encode_service_log("svc", 1024).unwrap();
+    session
+        .request_service(SERVICE_OP_LOG, &log, Some(1024), deadline())
+        .unwrap();
+    loop {
+        match session
+            .next_exec_event(service_exec, Some(deadline()))
+            .unwrap()
+        {
+            ExecEvent::Service(Ok(ServiceReply::Log(_))) => break,
+            ExecEvent::Stdout(_) | ExecEvent::Stderr(_) | ExecEvent::Acknowledged(_) => {}
+            event => panic!("unexpected service event: {event:?}"),
+        }
+    }
+    session.cancel_exec(service_exec, deadline()).unwrap();
+    loop {
+        match session
+            .next_exec_event(service_exec, Some(deadline()))
+            .unwrap()
+        {
+            ExecEvent::Exit {
+                category: Outcome::Cancelled,
+                status,
+            } => {
+                assert_eq!(status, 128 + sys::Signal::SIGKILL as i32);
+                break;
+            }
+            ExecEvent::Stdout(_) | ExecEvent::Stderr(_) | ExecEvent::Acknowledged(_) => {}
+            event => panic!("unexpected execution event: {event:?}"),
+        }
+    }
+    let stop = encode_service_stop("svc", 200).unwrap();
+    let reply = session
+        .service(SERVICE_OP_STOP, &stop, None, deadline())
+        .unwrap();
+    match reply {
+        ServiceReply::State(state) => {
+            assert!(!state.running);
+            assert!(state.exit_code.is_some() || state.signal.is_some());
+        }
+        other => panic!("unexpected stop reply: {other:?}"),
+    }
 
     let reset_id = 4;
     session

@@ -439,6 +439,25 @@ fn ext4_image(journal: bool) -> Vec<u8> {
     image
 }
 
+/// Writes an ext4 superblock describing a file system of `blocks` blocks of `block_size` bytes,
+/// with `blocks_per_group` blocks per group, to the scratch device.
+fn write_ext4_geometry(guest: &Guest, blocks: u32, block_size: u32, blocks_per_group: u32) {
+    let mut image = ext4_image(false);
+    let log_block_size = block_size.ilog2() - 10;
+    image[1024 + 0x04..1024 + 0x08].copy_from_slice(&blocks.to_le_bytes());
+    image[1024 + 0x18..1024 + 0x1C].copy_from_slice(&log_block_size.to_le_bytes());
+    image[1024 + 0x20..1024 + 0x24].copy_from_slice(&blocks_per_group.to_le_bytes());
+    fs::write(guest.path("dev/vdb"), image).unwrap();
+}
+
+/// Sets the scratch device's size in sysfs to `sectors` 512-byte sectors.
+fn set_scratch_sectors(guest: &Guest, sectors: u64) {
+    write(
+        &guest.path("sys/class/block/vdb/size"),
+        format!("{sectors}\n"),
+    );
+}
+
 /// Returns an EROFS image's first 4 KiB, whose superblock holds `uuid`.
 fn erofs_image(uuid: Uuid) -> Vec<u8> {
     let mut image = vec![0; 4096];
@@ -526,6 +545,93 @@ fn assembly_mounts_the_image_and_the_scratch_under_the_overlay() {
     assert_eq!(lower.partition, None);
     assert_eq!(root.upper_kind, UpperKind::Scratch);
     assert_eq!(root.overlay_mode, OverlayMode::TrustedLowers);
+    root.teardown().unwrap();
+}
+
+#[test]
+fn a_scratch_ext4_file_system_grows_to_its_larger_device() {
+    let guest = Guest::new();
+    // A 16 MiB device: 4096 blocks of 4 KiB. The file system has 256 of them, and 32 blocks per
+    // group, so the device holds more than one more group.
+    set_scratch_sectors(&guest, 32768);
+    write_ext4_geometry(&guest, 256, 4096, 32);
+    let root = guest.assemble(&guest.assembly()).unwrap();
+    let target = guest.text("run/nvx/scratch");
+    assert!(
+        guest.kernel.calls().contains(&Call::Resize {
+            target,
+            blocks: 4096,
+        }),
+        "{:?}",
+        guest.kernel.calls()
+    );
+    assert!(
+        !guest
+            .kernel
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Diagnostic(_)))
+    );
+    root.teardown().unwrap();
+}
+
+#[test]
+fn a_scratch_ext4_file_system_with_no_whole_block_group_to_add_does_not_grow() {
+    // A 4 MiB device of 1024 4-KiB blocks already matches the file system.
+    let guest = Guest::new();
+    write_ext4_geometry(&guest, 1024, 4096, 32);
+    let root = guest.assemble(&guest.assembly()).unwrap();
+    assert!(
+        !guest
+            .kernel
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Resize { .. } | Call::Diagnostic(_)))
+    );
+    root.teardown().unwrap();
+
+    // A device with 31 more blocks holds less than one more block group, and is left alone.
+    let guest = Guest::new();
+    write_ext4_geometry(&guest, 1000, 4096, 32);
+    set_scratch_sectors(&guest, 1031 * 4096 / 512);
+    let root = guest.assemble(&guest.assembly()).unwrap();
+    assert!(
+        !guest
+            .kernel
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Resize { .. } | Call::Diagnostic(_)))
+    );
+    root.teardown().unwrap();
+}
+
+#[test]
+fn a_failed_scratch_resize_is_a_diagnostic_and_does_not_fail_the_boot() {
+    let guest = Guest::new();
+    set_scratch_sectors(&guest, 32768);
+    write_ext4_geometry(&guest, 256, 4096, 32);
+    guest.kernel.fail(
+        Operation::Resize,
+        guest.path("run/nvx/scratch"),
+        Errno::EOPNOTSUPP,
+    );
+    let root = guest.assemble(&guest.assembly()).unwrap();
+    let diagnostics: Vec<String> = guest
+        .kernel
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Diagnostic(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let message = &diagnostics[0];
+    assert!(
+        message.starts_with("NVX-INIT-ROOT: cannot grow the scratch file system on "),
+        "{message}"
+    );
+    assert!(message.contains("4096 blocks"), "{message}");
     root.teardown().unwrap();
 }
 

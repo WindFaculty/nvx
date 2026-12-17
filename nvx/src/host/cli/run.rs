@@ -714,6 +714,9 @@ fn cold_vm_config(
         },
         network,
         console: ConsoleAttachment::Listener,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             command_line: guest_tokens::render(&options.cmdline, filesystem.as_ref())
                 .map_err(error_with_cause)?,

@@ -107,7 +107,7 @@ pub(crate) use filesystem::{
 };
 pub(crate) use ioctl::{
     block_device_size, console_pending, flush_block_buffers, logical_block_size,
-    reread_partition_table, reseed_random,
+    reread_partition_table, reseed_random, resize_ext4,
 };
 pub(crate) use mapping::MemoryMapping;
 #[cfg(target_arch = "x86_64")]
@@ -121,8 +121,9 @@ pub(crate) use process::{
     ChildStatus, DirectStdout, ForkResult, ProcessId, Stdout, current_process, detach, exec,
     exit_immediately, fork, ignore_interrupt_and_hangup, is_unreaped, kill_process,
     kill_process_group, kill_through_pidfd, open_pidfd, process_exists, process_name,
-    reap_any_nonblocking, restore_sigpipe, take_inherited_descriptor, try_wait, wait,
-    write_port_diagnostic, write_standard_error,
+    reap_any_nonblocking, restore_sigpipe, signal_process, signal_process_group,
+    signal_through_pidfd, take_inherited_descriptor, try_wait, wait, write_port_diagnostic,
+    write_standard_error,
 };
 #[cfg(target_arch = "x86_64")]
 pub(crate) use process::{discard_standard_input, syscall_process_id};

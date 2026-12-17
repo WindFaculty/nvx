@@ -114,7 +114,7 @@ changes only when the module's purpose does.
 | [`nvx::Error`](#nvxerror) | `Error`, `ErrorKind`, and `Result`: the crate's error, which only `nvx` makes, and whose kinds callers act on |
 | [`nvx::host::runtime`](#nvxhostruntime) | `Runtime`: what every launch shares, the runtime's files and their identity, the hypervisor and its probe, and the launch options |
 | [`nvx::host::vm`](#nvxhostvm) | A private VM directory, cold, capture and restore preparation, owned launch commands, verified detached launch, confirmed stop, and control and console connections |
-| [`nvx::host::agent`](#nvxhostagent) | `Agent`: the client of the guest agent that a layered root runs, which maps host paths, runs workloads, and stops the VM, its `Workload`, and its `AgentError` |
+| [`nvx::host::agent`](#nvxhostagent) | `Agent`: the guest agent client for a layered root, with host mappings, workloads, background services, stop, and errors |
 | [`nvx::host::snapshot`](#nvxhostsnapshot) | Strict private snapshots, post-exit capture finishing, verified metadata, VM compatibility, captured NIC addresses, and time eligibility |
 | [`nvx::host::config`](#nvxhostconfig) | `VmConfig` and `CaptureConfig`: pure configuration, cold-boot kernel/OpenVMM arguments, portable length checks, and capture identity |
 | [`nvx::host::restore`](#nvxhostrestore) | A caller-driven restore to Ready without I/O or a clock, and its peer-verified restore-ready listener |
@@ -156,7 +156,8 @@ agent, and the fake OpenVMM, only the `agent` feature's
 [`Agent`](#nvxhostagent) speaks it, for the guest agent of a layered root.
 Its version 2, the only one that they speak, carries every control path, one
 frame per DATA record, and streams an execution's standard input, of which at
-most 64 KiB may wait for the guest's acknowledgement, and its output and error.
+most 64 KiB may wait for the guest's acknowledgement, and its output and error;
+its requests include guest resources and background services.
 
 The [conformance vectors](tests/vectors/README.md), and OpenVMM's vectors and
 cases of the `NVXS` session, pin the records and the `EXEC` and `MAPS` payloads
@@ -604,6 +605,25 @@ guest agent holds 64 KiB that it has not acknowledged; the caller then reads
 the input, and ending it again does nothing; a later `send_stdin` is an
 `InvalidRequest`.
 
+The guest agent also manages up to eight background services outside the
+execution slot. A `ServiceSpec` names a service (`[a-z0-9-]{1,32}`), a shell
+command run by `/bin/sh -c`, an optional absolute `cwd`, and extra `(name,
+value)` environment entries. `Agent::start_service` launches it through the
+workload path with the workload's credentials, root, environment, and
+namespaces, its own `service-<name>` cgroup, no standard input, and a 1 MiB
+ring log of standard output and error; `stop_service` sends `SIGTERM` to its
+cgroup and process group, then `SIGKILL` after the grace (5 seconds for a zero
+grace), and returns its exited state; `services` lists running and exited
+services; and `service_log` reads at most 1 MiB of the newest log bytes.
+`ServiceState` reports whether a service runs with its `pid`, or its
+`exit_code` or `signal` once exited. The guest agent reaps ended services
+without restarting them, kills every service when the VM stops, and refuses a
+capture with `service-running` while any service runs. While an execution
+runs, `Execution::request_service` sends a `ServiceRequest` and
+`next_event` returns its `ServiceReply` or `ServiceRejected` as
+`ExecEvent::Service`; a guest agent that refuses requests while an execution
+runs reports the `busy` category.
+
 `Execution::cancel` asks the guest agent to end the workload, which `next_event`
 then reports as `Exit` with `Outcome::Cancelled`, unless the workload ended
 first. Dropping an execution before its last event abandons it: the drop sends
@@ -659,6 +679,10 @@ err >&2; exit 3'` and reads its two streams and its exit status, and stops the
 VM with `Agent::stop` in the callback of `host::vm::stop`.
 
 ### `nvx::host::snapshot`
+
+A capture is the blockless platform capture of a fresh VM, which runs no
+workloads and no background services; a managed guest agent refuses a capture
+request with `service-running` while any service runs.
 
 `Snapshot::open` checks the one strict snapshot format: a private directory of
 exactly `key.bin`, `snapshot.json`, and `openvmm/`, which holds exactly
@@ -735,16 +759,24 @@ capture, or its restore: its processors, its memory in MiB, its `RootConfig`,
 the `View` that its workload has of it, its `NetworkConfig` if it has a NIC,
 the `ExportPlan` of the host paths that it exports, if any, the
 `ConsoleAttachment` of its boot console, a `Listener` for a client or
-`Disconnected`, whose device exists either way, and a `Boot`, what only a cold
-boot takes: the caller's own kernel command-line tokens and, for a capture, a
-`CaptureConfig`.
+`Disconnected`, whose device exists either way, its `management` ttrpc endpoint
+and `vsock` relay, an optional `socket_directory` for their short-named sockets,
+and a `Boot`, what only a cold boot takes: the caller's own kernel command-line
+tokens and, for a capture, a `CaptureConfig`.
 
-`Boot::memory_capacity_mib` must be `None`: OpenVMM reserves a memory capacity
-only for a capture, whose capacity `CaptureConfig::memory.capacity` alone
-supplies, and a cold boot without a capture reserves none. `VmConfig::check`
-and command-line rendering reject any `Boot::memory_capacity_mib` with
-`Unsupported`, with or without a capture, even if it matches the capture's,
-rather than emitting a `--memory-capacity` option that OpenVMM refuses.
+A cold boot without a capture may set `Boot::memory_capacity_mib` to a multiple
+of 128 MiB at least `VmConfig::memory_mib`, whose bytes fit OpenVMM's 64-bit
+count, and `VmConfig::memory_mib` must then be a multiple of 128 MiB too; the
+launch renders `--memory-capacity`. A capture supplies its capacity through
+`CaptureConfig::memory.capacity` and `VmConfig::check` rejects a
+`Boot::memory_capacity_mib` with a capture, even one that matches the capture's.
+`VmConfig::management` renders `--microvm-management <vm-dir>/openvmm-mgmt.sock`
+and `VmConfig::vsock` renders `--virtio-vsock-path <vm-dir>/vsock.sock` on a
+cold boot, with both sockets in `VmConfig::socket_directory` under short
+per-VM names when it is set; `nvx::host::vmm` is its minimal ttrpc client, and
+`SavedVm` keeps the saved paths for `query_memory`, `set_expansion_plugged`, and
+`vsock_host_path`.
+A restore refuses `vsock`, which OpenVMM's microVM snapshots do not support.
 
 A root is `Blockless`, the guest's own system from its initramfs, or `Layered`,
 a `LayeredRoot`: the path of an image and its `RootImage`, EROFS or a GPT disk,
@@ -2325,7 +2357,7 @@ as `nvx-snapshot` does.
 | `nvx-reseed [--generation-only] SEED_FILE [PREVIOUS]`, `nvx-reseed --sample` | Reseeds the kernel's random number generator from a seed file and checks its VM generation ID, or prints a random sample |
 | `nvx-exit [CODE]` | Stops the VM with an 8-bit exit code through OpenVMM's control port 0x604 (x86_64) |
 | `nvx-device-io file ...`, `nvx-device-io network ...`, `nvx-device-io map PATH TEXT` | The benchmark helper that measures file and UDP round-trip I/O and prints one JSON line, and reports a file benchmark's progress on stderr; `map` writes TEXT at the start of a file through a shared mapping and holds the dirty mapping until its standard input ends, for the microVM scenarios (x86_64) |
-| `nvx-managed-agent CONTROL_TTY ROOTFS HOSTNAME UID GID USER HOME` | Serves the managed control session and supervises sequential workloads (x86_64) |
+| `nvx-managed-agent CONTROL_TTY ROOTFS HOSTNAME UID GID USER HOME` | Serves the managed control session, supervises sequential workloads, and manages background services (x86_64) |
 | `nvx-ingress [inherit\|start] GATEWAY_IPV4` | Announces reachable TCP listeners and settled UDP sockets to the portable-network gateway, from a privileged source port that it binds, or, with `inherit`, from its standard input, a socket that the caller bound to one after the clone's process-free application; `start` binds such a socket and starts `inherit` on it in a session of its own, then exits once its program runs, or with status 1 if it does not start, for a guest agent that cannot hold the announcer; `test DIRECTORY` runs synthetic procfs snapshots |
 | `nvx-time [--report-only] COMMAND` | Enforces NVX time ABI v1: runs its conformance checks, repairs the wall clock after a restore, publishes the time state, and runs the discipline and violation-watcher daemon; `test NAME ...` runs its decoder and process test hooks (x86_64) |
 | `nvx-time-probe latency\|warp\|clock ...` | Diagnoses clock-read latency, cross-CPU TSC warp and offset, the clocks, CPUID, clock events, kernel messages, and optionally MSRs (x86_64) |

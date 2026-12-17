@@ -1,8 +1,9 @@
 //! The configuration of a VM, as one value that [`VmConfig::check`] checks without reading the
 //! host: the VM's processors and memory, its [`RootConfig`], the [`View`] that its workload has
-//! of it, its [`NetworkConfig`], the host paths that it exports, its [`ConsoleAttachment`], and
-//! what only its cold boot takes, a [`Boot`], with what a capture of the VM adds, a
-//! [`CaptureConfig`], whose [`CaptureIdentity`] names the capture's snapshots.
+//! of it, its [`NetworkConfig`], the host paths that it exports, its [`ConsoleAttachment`], its
+//! optional management [`ttrpc`](crate::host::vmm) endpoint and virtio-vsock relay, and what
+//! only its cold boot takes, a [`Boot`], with what a capture of the VM adds, a [`CaptureConfig`],
+//! whose [`CaptureIdentity`] names the capture's snapshots.
 //! An internal renderer builds a whole cold launch for [`crate::host::vm::create`],
 //! from that configuration and a
 //! [`Runtime`], without opening runtime paths or allocating endpoints.
@@ -19,6 +20,9 @@ use std::time::Duration;
 use super::filesystem::{ExportPlan, ReservedTargets};
 use super::network::{self, NetworkPolicy};
 use super::runtime::{GuestPowerAction, Hypervisor, Runtime};
+use super::vm_directory::{
+    check_socket_directory, management_socket_text, socket_paths, vsock_base_text,
+};
 use crate::error::{Error, Result};
 use crate::net::Ipv4Cidr;
 use crate::protocol::cmdline::{self, Parameter};
@@ -147,6 +151,21 @@ pub struct VmConfig {
     pub filesystem: Option<ExportPlan>,
     /// Where the output of the VM's boot console goes.
     pub console: ConsoleAttachment,
+    /// Whether OpenVMM serves its management ttrpc endpoint on `openvmm-mgmt.sock` in the VM
+    /// directory, or `<id>.m.sock` in [`Self::socket_directory`].
+    pub management: bool,
+    /// Whether OpenVMM attaches a virtio-vsock device whose guest connections are relayed to
+    /// host sockets named from `vsock.sock` in the VM directory, or `<id>.v` in
+    /// [`Self::socket_directory`].
+    pub vsock: bool,
+    /// An optional directory that holds the VM's management and virtio-vsock sockets under short
+    /// names unique to the VM, instead of the VM directory, so that their paths fit an AF_UNIX
+    /// address even when the VM directory is deep. `None` keeps them in the VM directory.
+    ///
+    /// A created directory has mode 0700 on Unix and inherits its parent's access control list on
+    /// Windows. The sockets themselves are still named in
+    /// [`VmOutputs`](crate::host::vm::VmOutputs), so a saved VM finds them again.
+    pub socket_directory: Option<PathBuf>,
     /// What only a cold boot takes: a VM that boots needs it, and one that a snapshot restores
     /// takes none.
     pub boot: Option<Boot>,
@@ -240,6 +259,10 @@ impl NetworkConfig {
 }
 
 /// What only a VM's cold boot takes.
+///
+/// A cold boot without a capture may set [`Self::memory_capacity_mib`] to reserve a memory
+/// capacity; [`VmConfig::management`] and [`VmConfig::vsock`] select the management endpoint and
+/// virtio-vsock relay of a cold boot. A capture takes its resources from [`CaptureConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Boot {
     /// The caller's own kernel command-line tokens, to which NVX adds those of what it lowers.
@@ -260,10 +283,12 @@ pub struct Boot {
     /// builder supplies. It requires exactly one `nvx_sandbox=1` token, as the guest's init splits
     /// the command line.
     pub command_line: String,
-    /// Must be `None`: OpenVMM reserves a memory capacity only for a capture, so a capture's
-    /// capacity is [`CaptureConfig::memory`]'s, and a cold boot without a capture reserves none.
-    /// [`VmConfig::check`] refuses any capacity here, with or without [`Self::capture`], even one
-    /// that matches the capture's.
+    /// The total memory capacity, in MiB, of a cold boot without a capture, which OpenVMM renders
+    /// as `--memory-capacity`. It is at least [`VmConfig::memory_mib`] and both are multiples of
+    /// 128 MiB. The memory beyond `memory_mib` is an expansion region that starts
+    /// unplugged and that [`crate::host::vmm::set_expansion_plugged`] plugs. Must be `None` with
+    /// [`Self::capture`], whose capacity [`CaptureConfig::memory`] supplies; [`VmConfig::check`]
+    /// refuses any capacity here with a capture, even one that matches the capture's.
     pub memory_capacity_mib: Option<u64>,
     /// What a capture of the VM adds, if the VM may be captured.
     pub capture: Option<CaptureConfig>,
@@ -506,7 +531,11 @@ impl VmConfig {
     /// lifecycle nor workload-identity flags are rendered; the caller owns its guest tokens.
     /// `runtime.windows_breakaway` is process-launch behavior, not an OpenVMM argument.
     /// A capture's resources and tier are rendered here; creation adds its checked block paths
-    /// and snapshot destination, then rechecks the complete command line.
+    /// and snapshot destination, then rechecks the complete command line. A cold boot without a
+    /// capture renders its `--memory-capacity`, and every launch renders
+    /// `--microvm-management` and `--virtio-vsock-path` when [`VmConfig::management`] and
+    /// [`VmConfig::vsock`] are enabled, with their sockets in
+    /// [`VmConfig::socket_directory`] when set and otherwise in the directory of `report`.
     ///
     /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a refused
     /// configuration, no [`Boot`], empty or NUL-containing required names
@@ -535,9 +564,14 @@ impl VmConfig {
         let console = self.console_backend(runtime, endpoint, console_endpoint)?;
         let mut arguments = self.device_arguments(false)?;
         let capture = self.boot.as_ref().and_then(|boot| boot.capture.as_ref());
+        let memory_capacity_mib = capture
+            .is_none()
+            .then(|| self.boot.as_ref().and_then(|boot| boot.memory_capacity_mib))
+            .flatten();
         arguments.extend(boot_arguments(
             runtime.hypervisor,
             capture.map_or(self.memory_mib, |capture| capture.memory.boot),
+            memory_capacity_mib,
             &runtime.kernel,
             &runtime.initramfs,
             &command_line,
@@ -545,6 +579,9 @@ impl VmConfig {
         if let Some(capture) = capture {
             arguments.extend(capture.openvmm_arguments());
         }
+        let dir = report.parent().unwrap_or_else(|| Path::new(""));
+        arguments.extend(self.management_arguments(dir)?);
+        arguments.extend(self.vsock_arguments(dir)?);
         arguments.extend(console_arguments(&console, endpoint, report));
         arguments.extend(runtime_arguments(runtime)?);
         check_argument_nuls(&arguments)?;
@@ -669,6 +706,13 @@ impl VmConfig {
                 capture.map_or(self.memory_mib, |capture| capture.memory.boot)
             )
             .into(),
+        ]);
+        if capture.is_none()
+            && let Some(capacity) = self.boot.as_ref().and_then(|boot| boot.memory_capacity_mib)
+        {
+            arguments.extend(["--memory-capacity".into(), format!("{capacity}M").into()]);
+        }
+        arguments.extend([
             "--cmdline".into(),
             command_line.into(),
             "--virtio-console".into(),
@@ -681,8 +725,30 @@ impl VmConfig {
         if let Some(capture) = capture {
             arguments.extend(capture.openvmm_arguments());
         }
+        arguments.extend(self.management_arguments(Path::new(""))?);
+        arguments.extend(self.vsock_arguments(Path::new(""))?);
         check_argument_nuls(&arguments)?;
         Ok(arguments)
+    }
+
+    /// Renders the management ttrpc endpoint arguments when [`VmConfig::management`] is enabled:
+    /// `--microvm-management <socket>`.
+    pub(in crate::host) fn management_arguments(&self, dir: &Path) -> Result<Vec<OsString>> {
+        if !self.management {
+            return Ok(Vec::new());
+        }
+        let path = management_socket_text(&socket_paths(dir, self.socket_directory.as_deref()).0)?;
+        Ok(vec!["--microvm-management".into(), path.into()])
+    }
+
+    /// Renders the virtio-vsock device arguments when [`VmConfig::vsock`] is enabled:
+    /// `--virtio-vsock-path <base>`.
+    pub(in crate::host) fn vsock_arguments(&self, dir: &Path) -> Result<Vec<OsString>> {
+        if !self.vsock {
+            return Ok(Vec::new());
+        }
+        let path = vsock_base_text(&socket_paths(dir, self.socket_directory.as_deref()).1)?;
+        Ok(vec!["--virtio-vsock-path".into(), path.into()])
     }
 
     /// Renders a boot's kernel text that OpenVMM's control console accepts: without double quotes
@@ -803,8 +869,12 @@ impl VmConfig {
     /// without a path, or with a RAM upper whose cap is not 1 to 90 percent; a hostname that is
     /// empty, longer than [`MAX_HOSTNAME_BYTES`], or holds a NUL; an export that
     /// [`ExportPlan::check`] refuses for the root, whose error is the source; a boot's capture
-    /// that [`CaptureConfig::check`] refuses; a boot memory capacity, which only a capture
-    /// reserves; caller boot tokens that collide with the root's,
+    /// that [`CaptureConfig::check`] refuses; a [`Boot::memory_capacity_mib`] with a capture, or
+    /// one without a capture that is below the memory, not a multiple of 128 MiB, not aligned
+    /// with a memory that is, or above 17592186044415 MiB; [`VmConfig::vsock`] on a restore or a
+    /// capture, which OpenVMM's snapshots do not support; a [`VmConfig::socket_directory`] whose
+    /// derived management or vsock socket paths do not fit an AF_UNIX address; caller boot tokens that collide with
+    /// the root's,
     /// the view's, `nvx_maps`, or any `virtfs_*` name; and, outside a capture, a caller boot token
     /// that OpenVMM's machine profile owns, which [`Boot::command_line`] lists, and which OpenVMM
     /// would refuse at every launch, and then a caller's clock parameter that OpenVMM's time ABI
@@ -855,12 +925,36 @@ impl VmConfig {
             capture.check()?;
         }
         if let Some(boot) = &self.boot {
-            // OpenVMM takes `--memory-capacity` only with `--snapshot-destination`.
-            if boot.memory_capacity_mib.is_some() {
-                return Err(Error::unsupported(
-                    "Boot.memory_capacity_mib must be None, since OpenVMM reserves a memory \
-                     capacity only for a capture; use CaptureConfig.memory.capacity instead",
-                ));
+            if boot.capture.is_some() {
+                if boot.memory_capacity_mib.is_some() {
+                    return Err(Error::unsupported(
+                        "Boot.memory_capacity_mib must be None, since OpenVMM reserves a memory \
+                         capacity only for a capture; use CaptureConfig.memory.capacity instead",
+                    ));
+                }
+            } else if let Some(capacity) = boot.memory_capacity_mib {
+                if !self.memory_mib.is_multiple_of(MEMORY_BLOCK_MIB)
+                    || !capacity.is_multiple_of(MEMORY_BLOCK_MIB)
+                {
+                    return Err(Error::unsupported(format!(
+                        "Boot.memory_capacity_mib of {capacity} MiB and VmConfig.memory_mib of \
+                         {} MiB must each be a multiple of {MEMORY_BLOCK_MIB} MiB",
+                        self.memory_mib
+                    )));
+                }
+                if capacity < self.memory_mib {
+                    return Err(Error::unsupported(format!(
+                        "Boot.memory_capacity_mib of {capacity} MiB is below VmConfig.memory_mib \
+                         of {} MiB",
+                        self.memory_mib
+                    )));
+                }
+                if capacity > MAX_MEMORY_MIB {
+                    return Err(Error::unsupported(format!(
+                        "Boot.memory_capacity_mib of {capacity} MiB exceeds {MAX_MEMORY_MIB} MiB, \
+                         the most whose bytes OpenVMM counts in 64 bits"
+                    )));
+                }
             }
             let guest = cmdline::init_tokens(boot.command_line.as_bytes()).map(|token| Parameter {
                 name: token.name,
@@ -908,6 +1002,26 @@ impl VmConfig {
                      refuses at every cold boot"
                 )));
             }
+        }
+        if self.vsock {
+            match &self.boot {
+                None => {
+                    return Err(Error::unsupported(
+                        "VmConfig.vsock requires a cold boot; OpenVMM snapshots do not support \
+                         virtio-vsock",
+                    ));
+                }
+                Some(boot) if boot.capture.is_some() => {
+                    return Err(Error::unsupported(
+                        "VmConfig.vsock cannot be enabled for a capture, since OpenVMM snapshots \
+                         do not support virtio-vsock",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(directory) = &self.socket_directory {
+            check_socket_directory(directory, self.management, self.vsock)?;
         }
         Ok(())
     }
@@ -1107,26 +1221,36 @@ impl CaptureConfig {
 fn boot_arguments(
     hypervisor: Hypervisor,
     memory_mib: u64,
+    memory_capacity_mib: Option<u64>,
     kernel: &Path,
     initrd: &Path,
     kernel_command_line: &str,
 ) -> Vec<OsString> {
     let memory = format!("{memory_mib}M");
-    [
+    let mut arguments: Vec<OsString> = [
         OsStr::new("--single-process"),
         OsStr::new("--hypervisor"),
         OsStr::new(hypervisor.as_str()),
         OsStr::new("--memory"),
         OsStr::new(&memory),
-        OsStr::new("--kernel"),
-        kernel.as_os_str(),
-        OsStr::new("--initrd"),
-        initrd.as_os_str(),
-        OsStr::new("--cmdline"),
-        OsStr::new(kernel_command_line),
     ]
     .map(OsStr::to_os_string)
-    .into()
+    .into();
+    if let Some(capacity) = memory_capacity_mib {
+        arguments.extend(["--memory-capacity".into(), format!("{capacity}M").into()]);
+    }
+    arguments.extend(
+        [
+            OsStr::new("--kernel"),
+            kernel.as_os_str(),
+            OsStr::new("--initrd"),
+            initrd.as_os_str(),
+            OsStr::new("--cmdline"),
+            OsStr::new(kernel_command_line),
+        ]
+        .map(OsStr::to_os_string),
+    );
+    arguments
 }
 
 /// Common console, control authentication, and report arguments of a cold launch.

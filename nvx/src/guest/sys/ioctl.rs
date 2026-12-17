@@ -80,6 +80,14 @@ nix::ioctl_read_bad!(
     u64
 );
 
+nix::ioctl_write_ptr_bad!(
+    /// Resizes a mounted ext4 file system online to the given number of blocks: Linux
+    /// `EXT4_IOC_RESIZE_FS`, `_IOW('f', 16, __u64)`.
+    ext4_ioc_resize_fs,
+    nix::request_code_write!(b'f', 16, size_of::<u64>()),
+    u64
+);
+
 /// Returns the number of bytes available for reading from `descriptor`.
 ///
 /// The local integer outlives `ioctl`, and the wrapper returns it only after the kernel reports
@@ -157,6 +165,14 @@ pub(crate) fn block_device_size(descriptor: BorrowedFd<'_>) -> Result<u64, Errno
     // SAFETY: `size` is writable for one `u64` and outlives the synchronous `BLKGETSIZE64`.
     unsafe { blkgetsize64(descriptor.as_raw_fd(), &raw mut size) }?;
     Ok(size)
+}
+
+/// Resizes the mounted ext4 file system that the directory `descriptor` opened online to
+/// `blocks` blocks, as the kernel's `EXT4_IOC_RESIZE_FS` ioctl does.
+pub(crate) fn resize_ext4(descriptor: &FileDescriptor, blocks: u64) -> Result<(), Errno> {
+    // SAFETY: `blocks` is readable for one `u64` and outlives the synchronous ioctl.
+    unsafe { ext4_ioc_resize_fs(descriptor.raw(), &raw const blocks) }?;
+    Ok(())
 }
 
 #[cfg(test)]

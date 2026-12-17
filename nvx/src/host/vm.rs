@@ -45,12 +45,14 @@ use crate::host::spawn;
 #[cfg(feature = "cli")]
 use crate::host::transport::{self, HostConnection};
 use crate::host::vm_directory::{
-    CONSOLE, CONTROL, RESTORE_READY, SOCKET_PATH_SIZE, check_sockets, io_error,
+    CONSOLE, CONTROL, MANAGEMENT, RESTORE_READY, SOCKET_PATH_SIZE, VSOCK, check_sockets,
+    create_socket_directory, io_error, management_socket_text, vsock_base_text,
 };
 pub use crate::host::vm_directory::{VmDir, VmOutputs, create_private_dir};
 use crate::host::{
     platform::inherit::Inherited,
     process::{Opened, Process, ProcessRef},
+    vmm,
 };
 use crate::protocol::CAPABILITY_LEN;
 use crate::{Error, Result};
@@ -120,6 +122,50 @@ pub struct SavedVm {
     pub process: ProcessRef,
     /// The runtime identity that the VM was launched with.
     pub runtime: RuntimeIdentity,
+    /// The management ttrpc socket, if the VM's configuration enabled management.
+    pub management: Option<PathBuf>,
+    /// The base path of the virtio-vsock relay, if the VM's configuration enabled vsock.
+    pub vsock: Option<PathBuf>,
+}
+
+impl SavedVm {
+    /// Queries the memory layout of this VM through its saved management endpoint, by
+    /// `deadline`.
+    ///
+    /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) when the VM was not
+    /// launched with management enabled; other failures are those of
+    /// [`vmm::query_memory`].
+    pub fn query_memory(&self, deadline: Instant) -> Result<vmm::MemoryState> {
+        let socket = self.management.as_deref().ok_or_else(|| {
+            Error::unsupported(
+                "the saved VM has no management socket; enable VmConfig.management when launching \
+                 the VM",
+            )
+        })?;
+        vmm::query_memory(socket, deadline)
+    }
+
+    /// Sets the plugged size of this VM's memory expansion region through its saved management
+    /// endpoint to `bytes`, and returns the resulting memory layout, by `deadline`.
+    ///
+    /// Fails as [`query_memory`](Self::query_memory) does.
+    pub fn set_expansion_plugged(&self, bytes: u64, deadline: Instant) -> Result<vmm::MemoryState> {
+        let socket = self.management.as_deref().ok_or_else(|| {
+            Error::unsupported(
+                "the saved VM has no management socket; enable VmConfig.management when launching \
+                 the VM",
+            )
+        })?;
+        vmm::set_expansion_plugged(socket, bytes, deadline)
+    }
+
+    /// Returns the host AF_UNIX socket path at which OpenVMM's virtio-vsock relay first looks for
+    /// the host listener of guest port `port`, if this VM enabled vsock.
+    pub fn vsock_host_path(&self, port: u32) -> Option<PathBuf> {
+        self.vsock
+            .as_deref()
+            .map(|base| vmm::vsock_host_path(base, port))
+    }
 }
 
 impl fmt::Debug for SavedVm {
@@ -131,6 +177,8 @@ impl fmt::Debug for SavedVm {
             .field("capability", &Capability(self.capability))
             .field("process", &self.process)
             .field("runtime", &self.runtime)
+            .field("management", &self.management)
+            .field("vsock", &self.vsock)
             .finish()
     }
 }
@@ -587,7 +635,31 @@ pub fn create(
     }
     VmDir::open(dir.path())?;
     let working_dir = vmm_working_dir(dir.path())?;
-    let outputs = dir.outputs(config.console == ConsoleAttachment::Listener)?;
+    let socket_directory = match &config.socket_directory {
+        Some(directory) => Some(absolute(directory).map_err(|error| {
+            Error::io(format!(
+                "cannot resolve the socket directory {}",
+                directory.display()
+            ))
+            .with_source(error)
+        })?),
+        None => None,
+    };
+    let mut outputs = dir.outputs(config.console == ConsoleAttachment::Listener)?;
+    if config.management {
+        outputs.management = Some(dir.management_socket(socket_directory.as_deref()));
+    }
+    if config.vsock {
+        outputs.vsock = Some(dir.vsock_base(socket_directory.as_deref()));
+    }
+    if let Some(path) = &outputs.management {
+        management_socket_text(path)?;
+    }
+    if let Some(path) = &outputs.vsock {
+        vsock_base_text(path)?;
+    }
+    let mut config = config.clone();
+    config.socket_directory = socket_directory;
     let ready_endpoint = if from.is_some() && !cfg!(windows) {
         Some(dir.restore_ready_endpoint()?)
     } else {
@@ -601,10 +673,22 @@ pub fn create(
         )?;
         let canonical = filesystem::canonicalize(dir.path())
             .map_err(|error| io_error("resolve", dir.path(), error))?;
-        for name in std::iter::once(CONTROL)
-            .chain(outputs.console.as_ref().map(|_| CONSOLE))
-            .chain(ready_endpoint.as_ref().map(|_| RESTORE_READY))
-        {
+        let mut names = vec![CONTROL];
+        if outputs.console.is_some() {
+            names.push(CONSOLE);
+        }
+        if ready_endpoint.is_some() {
+            names.push(RESTORE_READY);
+        }
+        if config.socket_directory.is_none() {
+            if outputs.management.is_some() {
+                names.push(MANAGEMENT);
+            }
+            if outputs.vsock.is_some() {
+                names.push(VSOCK);
+            }
+        }
+        for name in names {
             let endpoint = canonical.join(name);
             if endpoint.to_str().is_none() || endpoint.as_os_str().len() >= SOCKET_PATH_SIZE {
                 return Err(Error::unsupported(format!(
@@ -612,6 +696,14 @@ pub fn create(
                      {SOCKET_PATH_SIZE} bytes",
                     endpoint.display(),
                 )));
+            }
+        }
+        if config.socket_directory.is_none() {
+            if outputs.management.is_some() {
+                management_socket_text(&canonical.join(MANAGEMENT))?;
+            }
+            if outputs.vsock.is_some() {
+                vsock_base_text(&canonical.join(VSOCK))?;
             }
         }
     }
@@ -630,7 +722,6 @@ pub fn create(
         initramfs: resolve(&runtime.initramfs)?,
         ..runtime.clone()
     };
-    let mut config = config.clone();
     if let RootConfig::Layered(root) = &mut config.root {
         root.image = resolve(&root.image)?;
         if let UpperConfig::Scratch { path, .. } = &mut root.upper {
@@ -661,6 +752,12 @@ pub fn create(
                 unused_output(Path::new(console))?;
             }
         }
+        if let Some(path) = &outputs.management {
+            unused_output(path)?;
+        }
+        if let Some(path) = &outputs.vsock {
+            unused_output(path)?;
+        }
         let capability = Capability(generate_capability()?);
         if let Some(snapshot) = from {
             unused_output(&view)?;
@@ -684,6 +781,7 @@ pub fn create(
                 &outputs,
                 listener.endpoint(),
             )?;
+            create_configured_socket_directory(&config)?;
             ready = Some(listener);
             return Ok((capability, arguments, snapshot.nic(), None));
         }
@@ -739,6 +837,7 @@ pub fn create(
         } else {
             None
         };
+        create_configured_socket_directory(&config)?;
         Ok((capability, arguments, nic, capture_context))
     })();
     match checked {
@@ -774,6 +873,16 @@ pub fn create(
             ))
         }
     }
+}
+
+/// Creates the configured socket directory, when management or vsock uses it.
+fn create_configured_socket_directory(config: &VmConfig) -> Result<()> {
+    if let Some(directory) = &config.socket_directory
+        && (config.management || config.vsock)
+    {
+        create_socket_directory(directory)?;
+    }
+    Ok(())
 }
 
 /// Renders a restore without cold-boot inputs or a store/lease dependency.
@@ -822,6 +931,9 @@ fn restore_arguments(
         "--restore-ready-path".into(),
         ready.into(),
     ]);
+    let dir = outputs.outcome.parent().unwrap_or_else(|| Path::new(""));
+    arguments.extend(config.management_arguments(dir)?);
+    arguments.extend(config.vsock_arguments(dir)?);
     arguments.extend(console_arguments(
         &console,
         &outputs.endpoint,

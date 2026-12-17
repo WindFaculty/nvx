@@ -9,6 +9,7 @@ fn config() -> AgentConfig {
     AgentConfig {
         uid: c"1000".to_owned(),
         gid: c"1001".to_owned(),
+        root_workload: false,
         user: c"workload".to_owned(),
         home: c"/home/workload".to_owned(),
         restored_proxy: None,

@@ -17,8 +17,10 @@
 //! | `CANCEL` | `0x04` | Host | None |
 //! | `MAPS` | `0x06` | Host | A `MAPS` payload |
 //! | `CAPTURE` | `0x07` | Host | The capture request's flag |
+//! | `RESOURCES` | `0x08` | Host | A `RESOURCES` payload |
 //! | `STDIN` | `0x09` | Host | 1 or more bytes of an execution's standard input |
 //! | `STDIN_END` | `0x0a` | Host | None |
+//! | `SERVICE` | `0x0b` | Host | A `SERVICE` payload |
 //! | `READY` | `0x81` | Guest | The protocol version, one byte, then, in answer to a restored clone's `PING`, what Ready reports about the guest restore |
 //! | `STDOUT` | `0x82` | Guest | 1 or more bytes of an execution's standard output |
 //! | `STDERR` | `0x83` | Guest | 1 or more bytes of an execution's standard error |
@@ -35,8 +37,18 @@
 //! the host's `PING` is its request for the clone's Ready. `MAPS` and `CAPTURE` carry the payloads
 //! that their codecs encode and decode, as in version 1, and `READY` acknowledges them. `ERROR`
 //! refuses a request, and `BUSY` refuses one while an execution runs. `STOP` shuts the VM down,
-//! also while an execution runs, and `STOPPED` acknowledges it. Kind `0x08` is unassigned: a
-//! restored clone takes its guest-restore record from its restore packet, not from a request.
+//! also while an execution runs, and `STOPPED` acknowledges it. `RESOURCES` asks the guest agent
+//! for the guest's resources, optionally to change how many of its CPUs are online, and, in
+//! version 2 of its payload, to add and online or take offline and remove a range of its memory
+//! blocks; its `READY` carries the resources state as a `RESOURCES` reply payload, and its
+//! `ERROR` carries `invalid-request` or `resources-failed` (with `:<blocks>` appended when a
+//! removal stopped after that many blocks). The guest agent serves `RESOURCES` also while an
+//! execution runs. `SERVICE` starts, stops, lists, or reads the log of the guest agent's
+//! background services; its `READY` carries the service reply payload, one or more frames for a
+//! log, and its `ERROR` carries `invalid-request`, `service-exists`, `service-limit`,
+//! `service-not-found`, `service-failed`, or `service-running` for a capture request while a
+//! service runs. The guest agent serves `SERVICE` also while an execution runs. A restored clone
+//! takes its guest-restore record from its restore packet, not from a request.
 //!
 //! An `EXEC` starts an execution, which its `EXEC` payload describes as in version 1, and which
 //! its request ID names until the `EXIT` that ends it, or the `ERROR` that refuses it. Its
@@ -48,7 +60,9 @@
 //! whose `EXIT` reports it. Version 1's `FEATURES` request, `0x05`, has no place in version 2.
 //!
 //! NVX's guest agents and the fake OpenVMM run one execution at a time. A `STOP` while it runs
-//! ends it, whose `EXIT` comes before `STOPPED`. Bytes that its standard input never took, as
+//! ends it, whose `EXIT` comes before `STOPPED`; `RESOURCES` and `SERVICE` requests while it runs
+//! are served without ending it, and their replies carry the request's ID. Bytes that its
+//! standard input never took, as
 //! once the workload closed it, stay unacknowledged; `STDIN`, `STDIN_END` and `CANCEL` of an
 //! execution that ended get no answer; and standard input beyond the window, or after its end,
 //! ends the session.
@@ -80,10 +94,14 @@ const CANCEL: u8 = 0x04;
 const MAPS: u8 = 0x06;
 /// Kind of [`Frame::Capture`].
 const CAPTURE: u8 = 0x07;
+/// Kind of [`Frame::Resources`].
+const RESOURCES: u8 = 0x08;
 /// Kind of [`Frame::Stdin`].
 const STDIN: u8 = 0x09;
 /// Kind of [`Frame::StdinEnd`].
 const STDIN_END: u8 = 0x0a;
+/// Kind of [`Frame::Service`].
+const SERVICE: u8 = 0x0b;
 /// Kind of [`Frame::Ready`].
 const READY: u8 = 0x81;
 /// Kind of [`Frame::Stdout`].
@@ -161,10 +179,16 @@ pub(crate) enum Frame<'a> {
     Maps(&'a [u8]),
     /// `CAPTURE`: asks nvx-init to capture the VM, with the capture request's payload.
     Capture(&'a [u8]),
+    /// `RESOURCES`: asks the guest agent for the guest's resources, and optionally to change how
+    /// many of its CPUs are online, with a `RESOURCES` payload.
+    Resources(&'a [u8]),
     /// `STDIN`: bytes of the standard input of the execution that the request ID names.
     Stdin(&'a [u8]),
     /// `STDIN_END`: ends the standard input of the execution that the request ID names.
     StdinEnd,
+    /// `SERVICE`: asks the guest agent to start, stop, list, or read the log of a background
+    /// service, with a `SERVICE` payload.
+    Service(&'a [u8]),
     /// `READY`: acknowledges a request.
     Ready {
         /// The protocol version that the guest agent speaks.
@@ -276,8 +300,10 @@ impl<'a> Frame<'a> {
             Self::Cancel => (CANCEL, 0, &[], &[]),
             Self::Maps(data) => (MAPS, 0, &[], data),
             Self::Capture(data) => (CAPTURE, 0, &[], data),
+            Self::Resources(data) => (RESOURCES, 0, &[], data),
             Self::Stdin(data) => (STDIN, 0, &[], data),
             Self::StdinEnd => (STDIN_END, 0, &[], &[]),
+            Self::Service(data) => (SERVICE, 0, &[], data),
             Self::Ready {
                 version,
                 activation,
@@ -345,8 +371,10 @@ impl<'a> Frame<'a> {
             CANCEL => empty(Self::Cancel),
             MAPS => Some(Self::Maps(payload)),
             CAPTURE => Some(Self::Capture(payload)),
+            RESOURCES => Some(Self::Resources(payload)),
             STDIN => Some(Self::Stdin(payload)),
             STDIN_END => empty(Self::StdinEnd),
+            SERVICE => Some(Self::Service(payload)),
             READY => payload
                 .split_first()
                 .map(|(&version, activation)| Self::Ready {

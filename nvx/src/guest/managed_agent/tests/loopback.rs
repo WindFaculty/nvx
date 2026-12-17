@@ -12,7 +12,7 @@ use crate::protocol::{
     OUTER_RESET, OuterHeader,
 };
 
-use super::seam::tests::{TestSystem, start_as_privileged};
+use super::seam::tests::TestSystem;
 
 struct BrokerCore {
     guest: UnixStream,

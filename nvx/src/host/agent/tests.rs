@@ -3,7 +3,9 @@ use std::io;
 
 use super::*;
 use crate::host::session::tests::{
-    MAPS, PING, STOP, attached_recording, deadline, encode, outer, ready, ready_frame,
+    MAPS, PING, RESOURCES, SERVICE, STOP, attached_recording, deadline, encode, outer, ready,
+    ready_frame, resources_frame, resources_v2_frame, responding, service_exited,
+    service_ready_frame, service_running,
 };
 use crate::protocol::OUTER_RESET;
 use crate::protocol::v2::Frame;
@@ -34,6 +36,316 @@ fn an_agent_pings_maps_and_stops_through_the_guest_agent() {
     assert_eq!(kinds, [PING, MAPS, STOP]);
     // A `MAPS` payload starts with the index of its first entry and the count of its entries.
     assert_eq!(requests[1].1[..8], [0, 0, 0, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn an_agent_reads_and_sets_guest_resources_through_the_guest_agent() {
+    let (session, requests) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![resources_frame(id, 3, 8, 131_072, 65_536)],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let state = agent
+        .set_resources(&ResourceRequest::new(Some(3)), deadline())
+        .unwrap();
+    assert_eq!(
+        state,
+        ResourceState {
+            online_cpus: 3,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        }
+    );
+    let state = agent
+        .set_resources(&ResourceRequest::default(), deadline())
+        .unwrap();
+    assert_eq!(state.online_cpus, 3);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            (RESOURCES, vec![1, 0, 0, 0, 3, 0, 0, 0]),
+            (RESOURCES, vec![1, 0, 0, 0, 0, 0, 0, 0]),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_sends_memory_changes_and_reports_the_hotplugged_state() {
+    let (session, requests) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![resources_v2_frame(
+            id,
+            3,
+            8,
+            131_072,
+            65_536,
+            0x0800_0000,
+            2,
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let state = agent
+        .set_resources(
+            &ResourceRequest::new(Some(3)).with_memory(MemoryChange::new(
+                0x8000_0000,
+                0x0800_0000,
+                MemoryAction::Add,
+            )),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(
+        state,
+        ResourceState {
+            online_cpus: 3,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: Some(0x0800_0000),
+            hotplugged_blocks_online: Some(2),
+        }
+    );
+    let expected = [
+        &2u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &3u32.to_le_bytes(),
+        &0x8000_0000u64.to_le_bytes(),
+        &0x0800_0000u64.to_le_bytes(),
+        &[1, 0, 0, 0, 0, 0, 0, 0][..],
+    ]
+    .concat();
+    assert_eq!(*requests.lock().unwrap(), [(RESOURCES, expected)]);
+}
+
+#[test]
+fn an_agent_starts_and_stops_bringing_up_services_through_the_guest_agent() {
+    let running = service_running("svc", 42, 1234);
+    let reply = running.clone();
+    let (session, requests) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_START,
+            &protocol::ServiceReplyPayload::State(reply.clone()),
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let spec = ServiceSpec::new("svc", "sleep 30")
+        .with_cwd("/tmp")
+        .with_env("A", "b=c");
+    let state = agent.start_service(&spec, deadline()).unwrap();
+    assert_eq!(
+        state,
+        ServiceState {
+            name: "svc".to_owned(),
+            running: true,
+            pid: Some(42),
+            exit_code: None,
+            signal: None,
+        }
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, SERVICE);
+    assert_eq!(
+        protocol::decode_service_request(&requests[0].1).unwrap(),
+        protocol::ServiceRequestPayload::Start {
+            name: "svc".to_owned(),
+            command: "sleep 30".to_owned(),
+            cwd: Some("/tmp".to_owned()),
+            env: vec![("A".to_owned(), "b=c".to_owned())],
+        }
+    );
+    drop(requests);
+
+    let exited = service_exited("svc", None, Some(15));
+    let reply = exited.clone();
+    let (session, requests) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_STOP,
+            &protocol::ServiceReplyPayload::State(reply.clone()),
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let state = agent
+        .stop_service("svc", Duration::from_millis(250), deadline())
+        .unwrap();
+    assert_eq!(
+        state,
+        ServiceState {
+            name: "svc".to_owned(),
+            running: false,
+            pid: None,
+            exit_code: None,
+            signal: Some(15),
+        }
+    );
+    assert_eq!(
+        protocol::decode_service_request(&requests.lock().unwrap()[0].1).unwrap(),
+        protocol::ServiceRequestPayload::Stop {
+            name: "svc".to_owned(),
+            grace_ms: 250,
+        }
+    );
+}
+
+#[test]
+fn an_agent_lists_services_and_reads_chunked_logs_through_the_guest_agent() {
+    let listed = vec![
+        service_running("a", 7, 99),
+        service_exited("b", Some(7), None),
+    ];
+    let reply = listed.clone();
+    let (session, requests) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(reply.clone()),
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    assert_eq!(
+        agent.services(deadline()).unwrap(),
+        vec![
+            ServiceState {
+                name: "a".to_owned(),
+                running: true,
+                pid: Some(7),
+                exit_code: None,
+                signal: None,
+            },
+            ServiceState {
+                name: "b".to_owned(),
+                running: false,
+                pid: None,
+                exit_code: Some(7),
+                signal: None,
+            },
+        ]
+    );
+    assert_eq!(
+        protocol::decode_service_request(&requests.lock().unwrap()[0].1).unwrap(),
+        protocol::ServiceRequestPayload::List
+    );
+
+    let (session, requests) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 0,
+                    bytes: b"he".to_vec(),
+                },
+            ),
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 2,
+                    bytes: b"llo".to_vec(),
+                },
+            ),
+        ],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    assert_eq!(agent.service_log("a", 5, deadline()).unwrap(), b"hello");
+    assert_eq!(
+        protocol::decode_service_request(&requests.lock().unwrap()[0].1).unwrap(),
+        protocol::ServiceRequestPayload::Log {
+            name: "a".to_owned(),
+            max_bytes: 5,
+        }
+    );
+}
+
+#[test]
+fn refused_and_invalid_service_requests_report_their_categories_or_send_nothing() {
+    let (session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![encode(
+            id,
+            Frame::Error {
+                status: 28,
+                category: b"service-limit",
+            },
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let error = agent
+        .start_service(&ServiceSpec::new("svc", "true"), deadline())
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::host::agent::AgentErrorKind::Protocol);
+    assert_eq!(
+        error.to_string(),
+        "the guest agent did not apply the service request: service-limit (status 28)"
+    );
+
+    let (session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![encode(id, Frame::Busy)],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let error = agent.services(deadline()).unwrap_err();
+    assert_eq!(error.kind(), crate::host::agent::AgentErrorKind::Protocol);
+    assert_eq!(
+        error.to_string(),
+        "the guest agent did not apply the service request: busy (status 16)"
+    );
+
+    let (session, requests) = responding(Box::new(|kind, id| match kind {
+        PING => vec![ready_frame(id, &[])],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let error = agent
+        .start_service(&ServiceSpec::new("Bad", "true"), deadline())
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        crate::host::agent::AgentErrorKind::InvalidRequest
+    );
+    let error = agent
+        .service_log("svc", 1024 * 1024 + 1, deadline())
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        crate::host::agent::AgentErrorKind::InvalidRequest
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    agent.ping(deadline()).unwrap();
+}
+
+#[test]
+fn a_refused_resources_request_is_a_protocol_error() {
+    let (session, _) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![encode(
+            id,
+            Frame::Error {
+                status: 22,
+                category: b"invalid-request",
+            },
+        )],
+        _ => Vec::new(),
+    }));
+    let mut agent = Agent::from_session(session);
+    let error = agent
+        .set_resources(&ResourceRequest::new(Some(9)), deadline())
+        .unwrap_err();
+    assert_eq!(error.kind(), AgentErrorKind::Protocol);
+    assert_eq!(
+        error.to_string(),
+        "the guest agent did not apply the resources request: invalid-request (status 22)"
+    );
 }
 
 #[test]

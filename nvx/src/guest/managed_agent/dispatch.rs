@@ -1,18 +1,21 @@
 use std::ffi::CString;
+use std::time::Instant;
 
 use crate::guest::init::Runtime;
 use crate::guest::mappings::{Mapper, MappingTable, SourceRoot};
 use crate::guest::sys::{self, Errno, FileDescriptor};
 use crate::protocol::{
-    self, APP_CANCEL, APP_CAPTURE, APP_EXEC, APP_MAPS, APP_PING, APP_READY, APP_STOP, APP_STOPPED,
-    INVALID_REQUEST, MAPPINGS_INCOMPLETE, UNSUPPORTED_OPERATION,
+    self, APP_CANCEL, APP_CAPTURE, APP_EXEC, APP_MAPS, APP_PING, APP_READY, APP_RESOURCES,
+    APP_SERVICE, APP_STOP, APP_STOPPED, INVALID_REQUEST, MAPPINGS_INCOMPLETE, SERVICE_RUNNING,
+    UNSUPPORTED_OPERATION,
 };
 
 use super::diagnostics;
 use super::mappings::{HostMappings, MappingError};
 use super::seam::{Paths, RealSystem, System};
+use super::service::{self, Services};
 use super::session::{Event, ReceiveFailure, Request, Session};
-use super::{AgentConfig, exec, launch, tty};
+use super::{AgentConfig, exec, launch, resources, tty};
 
 impl AgentConfig {
     /// Takes a layered cold boot's CLI identity and its already-resolved account defaults.
@@ -32,11 +35,26 @@ impl AgentConfig {
         if identities.next().is_some() {
             return Err(Errno::EINVAL);
         }
-        launch::parse_id(uid)?;
-        launch::parse_id(gid)?;
+        // Opt-in root mode: at most one `nvx_workload_root=1`, beside exactly `0:0`.
+        let mut roots = crate::protocol::cmdline::init_tokens(command_line)
+            .filter(|token| token.name == b"nvx_workload_root");
+        let root_workload = match roots.next() {
+            None => false,
+            Some(token) if token.value == Some(b"1") && roots.next().is_none() => true,
+            _ => return Err(Errno::EINVAL),
+        };
+        if root_workload {
+            if launch::parse_id_root(uid)? != 0 || launch::parse_id_root(gid)? != 0 {
+                return Err(Errno::EINVAL);
+            }
+        } else {
+            launch::parse_id(uid)?;
+            launch::parse_id(gid)?;
+        }
         Ok(Self {
             uid: sys::c_string(uid)?,
             gid: sys::c_string(gid)?,
+            root_workload,
             user,
             home,
             restored_proxy: None,
@@ -63,6 +81,7 @@ impl AgentConfig {
         let config = Self {
             uid: c"0".to_owned(),
             gid: c"0".to_owned(),
+            root_workload: false,
             user: c"".to_owned(),
             home: c"".to_owned(),
             restored_proxy: None,
@@ -127,37 +146,119 @@ pub(crate) fn run(
             Err(error)
         };
     }
+    if !session.rootless() {
+        // Mount the agent's own writable sysfs before any host mapping can take its path.
+        let _ = system.writable_sysfs();
+    }
     let mut restored = None;
+    let mut boot_memory = resources::BootMemory::default();
+    let mut services = Services::new();
+    let mut outcome = Ok(Outcome::Stopped);
     loop {
+        if services.has_active() {
+            loop {
+                let control_ready = {
+                    let mut descriptors = vec![(session.descriptor().borrowed(), false)];
+                    descriptors.extend(
+                        services
+                            .descriptors()
+                            .into_iter()
+                            .map(|descriptor| (descriptor, false)),
+                    );
+                    match crate::guest::sys::ready(&descriptors, 25) {
+                        Ok(ready) => ready[0],
+                        Err(Errno::EINTR) => continue,
+                        Err(error) => {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                };
+                if control_ready {
+                    break;
+                }
+                if let Err(error) = services.tick(system, session, Instant::now()) {
+                    if session.stopping() {
+                        outcome = Ok(Outcome::Stopped);
+                    } else {
+                        diagnostics::error(system, "data", error as i32);
+                        outcome = Err(error);
+                    }
+                    break;
+                }
+            }
+            if outcome.is_err() || matches!(outcome, Ok(Outcome::Stopped)) && session.stopping() {
+                break;
+            }
+            if session.stopping() {
+                outcome = Ok(Outcome::Stopped);
+                break;
+            }
+        }
         let payload = match session.next_event() {
             Ok(Event::Reset) => {
                 if let Err(error) = session.acknowledge() {
                     if session.stopping() {
-                        return Ok(Outcome::Stopped);
+                        outcome = Ok(Outcome::Stopped);
+                        break;
                     }
                     diagnostics::error(system, "reset-ack", error as i32);
-                    return Err(error);
+                    outcome = Err(error);
+                    break;
                 }
                 continue;
             }
             Ok(Event::Data(payload)) => payload,
-            Err(_) if session.stopping() => return Ok(Outcome::Stopped),
-            Err(failure) => return Err(report_failure(system, failure)),
+            Err(_) if session.stopping() => {
+                outcome = Ok(Outcome::Stopped);
+                break;
+            }
+            Err(failure) => {
+                outcome = Err(report_failure(system, failure));
+                break;
+            }
         };
+        if let Err(error) = services.tick(system, session, Instant::now()) {
+            if session.stopping() {
+                outcome = Ok(Outcome::Stopped);
+            } else {
+                diagnostics::error(system, "data", error as i32);
+                outcome = Err(error);
+            }
+            break;
+        }
         // As in the C agent, a DATA record that fails also reports the `data` stage, after any
         // more specific stage. Its status is the error that ends the session, which
         // `control-session` reports too: `EPROTO` where C's `errno` was incidental, as after a
         // validation failure.
-        match handle_data(system, session, config, &mut restored, mappings, &payload) {
-            Ok(Some(outcome)) => return Ok(outcome),
+        match handle_data(
+            system,
+            session,
+            config,
+            &mut restored,
+            mappings,
+            &mut boot_memory,
+            &mut services,
+            &payload,
+        ) {
+            Ok(Some(returned)) => {
+                outcome = Ok(returned);
+                break;
+            }
             Ok(None) => {}
-            Err(_) if session.stopping() => return Ok(Outcome::Stopped),
+            Err(_) if session.stopping() => {
+                outcome = Ok(Outcome::Stopped);
+                break;
+            }
             Err(error) => {
                 diagnostics::error(system, "data", error as i32);
-                return Err(error);
+                outcome = Err(error);
+                break;
             }
         }
     }
+    services.shutdown(system, session);
+    outcome
 }
 
 /// Reports a record from the broker that ended the session at the C agent's stage, and returns
@@ -187,12 +288,15 @@ fn report_failure(system: &mut impl System, failure: ReceiveFailure) -> Errno {
 
 /// Decodes the NVXC request of one DATA payload and serves it, returning the outcome that ends
 /// the session, if any.
+#[allow(clippy::too_many_arguments)]
 fn handle_data(
     system: &mut impl System,
     session: &mut Session,
     config: &AgentConfig,
     restored: &mut Option<AgentConfig>,
     mappings: &mut HostMappings,
+    boot_memory: &mut resources::BootMemory,
+    services: &mut Services,
     payload: &[u8],
 ) -> Result<Option<Outcome>, Errno> {
     let request = match session.accept_request(payload) {
@@ -226,7 +330,9 @@ fn handle_data(
     let config = restored.as_ref().unwrap_or(config);
     match request.kind {
         APP_CAPTURE => {
-            if session.queue_capture(request, false)? {
+            if services.has_running() {
+                session.send_error(request.request_id, Errno::EBUSY as i32, SERVICE_RUNNING)?;
+            } else if session.queue_capture(request, false)? {
                 return finish_capture(session, restored, mappings);
             }
         }
@@ -275,8 +381,11 @@ fn handle_data(
                 request.request_id,
                 &execution,
                 &mut stop,
+                boot_memory,
+                services,
             )?;
             if let Some(request_id) = stop {
+                services.shutdown(system, session);
                 return stopped(system, session, request_id);
             }
             if session.capture_pending() {
@@ -285,6 +394,31 @@ fn handle_data(
         }
         APP_CANCEL => {
             // The targeted workload has already reported its outcome.
+        }
+        APP_RESOURCES => resources::serve(
+            system,
+            session,
+            boot_memory,
+            request.request_id,
+            request.payload,
+        )?,
+        APP_SERVICE => {
+            if !mappings.table.is_complete() {
+                session.send_error(
+                    request.request_id,
+                    Errno::EAGAIN as i32,
+                    MAPPINGS_INCOMPLETE,
+                )?;
+                return Ok(None);
+            }
+            service::serve(
+                system,
+                session,
+                config,
+                services,
+                request.request_id,
+                request.payload,
+            )?;
         }
         APP_MAPS => match super::mappings::apply_request(system, mappings, request.payload) {
             Ok(()) => session.send_app(APP_READY, request.request_id, 0, &[])?,
@@ -300,6 +434,7 @@ fn handle_data(
             if !request.payload.is_empty() {
                 return Err(Errno::EPROTO);
             }
+            services.shutdown(system, session);
             return stopped(system, session, request.request_id);
         }
         _ => session.send_error(
@@ -327,6 +462,7 @@ fn finish_capture(
         *restored = Some(AgentConfig {
             uid: CString::new(handoff.workload.uid.to_string()).expect("decimal UID"),
             gid: CString::new(handoff.workload.gid.to_string()).expect("decimal GID"),
+            root_workload: false,
             user: handoff.user,
             home: handoff.home,
             restored_proxy: Some(handoff.proxy),

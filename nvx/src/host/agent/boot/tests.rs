@@ -44,6 +44,28 @@ fn the_ids_that_nvx_init_refuses_fail_at_the_call() {
     );
 }
 
+#[test]
+fn a_root_workload_needs_the_flag_and_the_zero_identity() {
+    assert_eq!(
+        boot_command_line_privileged(0, 0, false, true).unwrap(),
+        "nvx_sandbox=1 nvx_mode=managed nvx_identity=0:0 nvx_workload_root=1"
+    );
+    // The flag beside any other identity is refused, and 0:0 without it still is.
+    for (uid, gid, root) in [
+        (0, 0, false),
+        (0, 1000, true),
+        (1000, 0, true),
+        (1000, 1000, true),
+    ] {
+        let error = boot_command_line_privileged(uid, gid, false, root).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::Unsupported,
+            "{uid}:{gid} root={root}"
+        );
+    }
+}
+
 // `protocol::workload` is built for the cli feature, not for the agent feature alone.
 #[cfg(feature = "cli")]
 #[test]

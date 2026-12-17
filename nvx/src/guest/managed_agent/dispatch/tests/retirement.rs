@@ -34,6 +34,10 @@ impl ExecutionCgroup for TestLeaf {
         Ok(())
     }
 
+    fn signal(&self, _signal: i32) -> Result<(), Errno> {
+        Ok(())
+    }
+
     fn remove_if_empty(&mut self) -> Result<bool, Errno> {
         Ok(self.phase.load(Ordering::Acquire) == EMPTY)
     }

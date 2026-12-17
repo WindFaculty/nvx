@@ -26,6 +26,10 @@ pub(in crate::host::cli) struct LaunchJournal {
     pub(super) outcome: PathBuf,
     pub(super) endpoint: String,
     pub(super) console: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) management: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) vsock: Option<PathBuf>,
     pub(super) runtime: RuntimeIdentity,
     pub(super) process: Option<ProcessRef>,
 }
@@ -58,6 +62,8 @@ impl LaunchJournal {
             outcome,
             endpoint,
             console,
+            management,
+            vsock,
         } = prepared.outputs();
         if *log != vm_dir.path().join(StateFile::Log.name())
             || *outcome != vm_dir.path().join(StateFile::Outcome.name())
@@ -78,6 +84,8 @@ impl LaunchJournal {
             outcome: outcome.clone(),
             endpoint: endpoint.clone(),
             console: console.clone(),
+            management: management.clone(),
+            vsock: vsock.clone(),
             runtime: runtime.clone(),
             process: None,
         })
@@ -96,6 +104,10 @@ pub(super) struct RuntimeRecord {
     capability: [u8; CAPABILITY_LEN],
     process: ProcessRef,
     runtime: RuntimeIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vsock: Option<PathBuf>,
 }
 
 impl From<&SavedVm> for RuntimeRecord {
@@ -106,6 +118,8 @@ impl From<&SavedVm> for RuntimeRecord {
             capability: saved.capability,
             process: saved.process.clone(),
             runtime: saved.runtime.clone(),
+            management: saved.management.clone(),
+            vsock: saved.vsock.clone(),
         }
     }
 }
@@ -131,6 +145,8 @@ impl LockedState {
             capability: record.capability,
             process: record.process,
             runtime: record.runtime,
+            management: record.management,
+            vsock: record.vsock,
         }))
     }
 

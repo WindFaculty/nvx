@@ -87,6 +87,8 @@ fn stop_verified(
         outcome: saved.vm_dir.path().join(StateFile::Outcome.name()),
         endpoint: saved.endpoint.clone(),
         console: None,
+        management: saved.management.clone(),
+        vsock: saved.vsock.clone(),
     };
     force_exit(process, &outputs, Deadline::after(timeout))
 }

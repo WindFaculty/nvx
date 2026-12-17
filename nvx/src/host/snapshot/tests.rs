@@ -1554,6 +1554,9 @@ impl RestoreFixture {
             }),
             filesystem: None,
             console: ConsoleAttachment::Disconnected,
+            management: false,
+            vsock: false,
+            socket_directory: None,
             boot: None,
         };
         let runtime = Runtime {

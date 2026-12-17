@@ -92,6 +92,11 @@ pub(crate) use app::APP_EXIT;
     all(feature = "guest", target_os = "linux", target_arch = "x86_64")
 ))]
 pub(crate) use app::APP_HEADER_LEN;
+#[cfg(any(
+    test,
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::APP_SERVICE;
 #[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use app::AppFrame;
 #[cfg(any(
@@ -100,6 +105,24 @@ pub(crate) use app::AppFrame;
     all(feature = "guest", target_os = "linux", target_arch = "x86_64")
 ))]
 pub(crate) use app::MAPPING_FAILED;
+#[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use app::RESOURCES_FAILED;
+#[cfg(any(
+    feature = "agent",
+    feature = "testing",
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::ResourcesMemoryAction;
+#[cfg(any(
+    feature = "testing",
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::ResourcesReply;
+#[cfg(any(
+    test,
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::ServiceRequestPayload;
 #[cfg(any(
     feature = "cli",
     feature = "testing",
@@ -126,8 +149,8 @@ pub(crate) use app::workload;
     all(feature = "guest", target_os = "linux", target_arch = "x86_64")
 ))]
 pub(crate) use app::{
-    APP_CANCEL, APP_ERROR, APP_EXEC, APP_MAPS, APP_PING, APP_READY, APP_STDERR, APP_STDOUT,
-    APP_STOP, APP_STOPPED,
+    APP_CANCEL, APP_ERROR, APP_EXEC, APP_MAPS, APP_PING, APP_READY, APP_RESOURCES, APP_STDERR,
+    APP_STDOUT, APP_STOP, APP_STOPPED,
 };
 #[cfg(any(
     feature = "testing",
@@ -135,7 +158,48 @@ pub(crate) use app::{
 ))]
 pub(crate) use app::{BUSY, CWD_FAILED, INVALID_REQUEST, LAUNCH_FAILED, MAPPINGS_INCOMPLETE};
 #[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use app::{RESOURCES_VERSION_2, ResourcesRequest};
+#[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use app::{
+    SERVICE_DEFAULT_GRACE_MS, SERVICE_EXISTS, SERVICE_FAILED, SERVICE_LIMIT,
+    SERVICE_MAX_COMMAND_BYTES, SERVICE_MAX_CWD_BYTES, SERVICE_MAX_ENV, SERVICE_MAX_ENV_KEY_BYTES,
+    SERVICE_MAX_ENV_VALUE_BYTES, SERVICE_MAX_LOG_BYTES, SERVICE_MAX_LOG_CHUNK,
+    SERVICE_MAX_SERVICES, SERVICE_NOT_FOUND, SERVICE_RUNNING, valid_service_name,
+};
+#[cfg(any(
+    feature = "agent",
+    feature = "testing",
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+#[cfg(any(
+    feature = "agent",
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::{
+    SERVICE_OP_LIST, SERVICE_OP_LOG, SERVICE_OP_START, SERVICE_OP_STOP, ServiceEntry,
+    ServiceReplyPayload, ServiceStatus,
+};
+#[cfg(all(feature = "guest", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use app::{decode_activation_record, decode_capture_payload};
+#[cfg(feature = "agent")]
+pub(crate) use app::{
+    decode_resources_reply, encode_resources_request, encode_resources_request_v2,
+};
+#[cfg(any(
+    feature = "testing",
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::{decode_resources_request, encode_resources_reply};
+#[cfg(feature = "agent")]
+pub(crate) use app::{
+    decode_service_reply, encode_service_list, encode_service_log, encode_service_start,
+    encode_service_stop,
+};
+#[cfg(any(
+    test,
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) use app::{decode_service_request, encode_service_reply};
 pub use boot::{MAPS_TOKEN, parse_host_mapping_count};
 #[cfg(feature = "testing")]
 pub(crate) use exec::decode_exec_payload;

@@ -125,6 +125,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         network: None,
         filesystem: None,
         console: ConsoleAttachment::Disconnected,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             command_line: boot_command_line(IDENTITY, IDENTITY, false)?,
             memory_capacity_mib: None,

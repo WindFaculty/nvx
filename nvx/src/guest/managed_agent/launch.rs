@@ -33,8 +33,17 @@ pub(crate) fn direct_request(
         arguments,
         environment,
         directory,
-        uid: parse_id(config.uid.as_bytes())?,
-        gid: parse_id(config.gid.as_bytes())?,
+        uid: if config.root_workload {
+            parse_id_root(config.uid.as_bytes())?
+        } else {
+            parse_id(config.uid.as_bytes())?
+        },
+        gid: if config.root_workload {
+            parse_id_root(config.gid.as_bytes())?
+        } else {
+            parse_id(config.gid.as_bytes())?
+        },
+        root_workload: config.root_workload,
         timeout: None,
         input: false,
         search_path: None,
@@ -118,6 +127,15 @@ pub(super) fn parse_id(text: &[u8]) -> Result<u32, Errno> {
     parse_decimal(text)
         .and_then(|id| u32::try_from(id).ok())
         .filter(|id| WORKLOAD_IDS.contains(id))
+        .ok_or(Errno::EINVAL)
+}
+
+/// Parses one decimal UID or GID that may be zero: only for an opt-in root workload,
+/// whose caller already required the pair `0:0`.
+pub(super) fn parse_id_root(text: &[u8]) -> Result<u32, Errno> {
+    parse_decimal(text)
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id == 0 || WORKLOAD_IDS.contains(&id))
         .ok_or(Errno::EINVAL)
 }
 #[cfg(test)]

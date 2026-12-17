@@ -115,6 +115,8 @@
 //!     network: None,
 //!     filesystem: None,
 //!     console: ConsoleAttachment::Disconnected,
+//!     management: false,
+//!     vsock: false,
 //!     boot: Some(Boot {
 //!         command_line: "quiet".to_owned(),
 //!         memory_capacity_mib: None,

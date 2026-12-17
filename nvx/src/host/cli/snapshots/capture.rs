@@ -314,6 +314,9 @@ fn capture(
         }),
         filesystem: None,
         console: ConsoleAttachment::Disconnected,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             memory_capacity_mib: None,
             command_line: "nvx_sandbox=1".to_owned(),

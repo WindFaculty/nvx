@@ -63,6 +63,7 @@ pub(super) fn request(script: &str) -> ExecRequest {
         directory: c"/".to_owned(),
         uid: 0,
         gid: 0,
+        root_workload: true,
         timeout: None,
         input: true,
         search_path: None,
@@ -471,7 +472,7 @@ fn failed_start_collector_checks(simulated: bool) {
                     c"exec sleep 30".to_owned(),
                 ],
             );
-            spec.set_workload(0, 0, false);
+            spec.set_workload(0, 0, false, false);
             if simulated {
                 spec.simulate_credentials(None);
             }
@@ -677,7 +678,7 @@ fn privileged_cleanup_keeps_group_failure_when_the_leader_is_already_gone() {
                     c"sleep 30 >/dev/null 2>&1 & echo $!; exit 0".to_owned(),
                 ],
             );
-            spec.set_workload(0, 0, false);
+            spec.set_workload(0, 0, false, false);
             spec.set_stream(1, writer);
             let started = sys::PreparedChild::new(spec).unwrap().spawn(None).unwrap();
             let leader = started.process;

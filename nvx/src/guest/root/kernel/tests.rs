@@ -37,6 +37,8 @@ pub(crate) enum Operation {
     Flush,
     /// A sync of a mounted file system, which its mount point names.
     SyncFileSystem,
+    /// A resize of the ext4 file system at a mount point, which the mount point names.
+    Resize,
     /// A reread of a disk's partition table, which the disk's block device names.
     Reread,
     /// An open beneath a directory, which the opened path names.
@@ -89,6 +91,15 @@ pub(crate) enum Call {
     Flush(String),
     /// A sync of the file system mounted at a mount point.
     SyncFileSystem(String),
+    /// An online resize of the ext4 file system at a mount point to a block count.
+    Resize {
+        /// The mount point.
+        target: String,
+        /// The new block count.
+        blocks: u64,
+    },
+    /// A diagnostic line written to the console.
+    Diagnostic(String),
     /// A reread of the partition table of a disk, which its block device's node names.
     Reread(String),
     /// A read of the partition table of the GPT disk on a block device, which its node names.
@@ -542,6 +553,20 @@ impl Kernel for FakeKernel {
     fn sync_file_system(&mut self, target: &CStr) -> Result<(), Errno> {
         let call = Call::SyncFileSystem(text(target));
         self.record(call, Operation::SyncFileSystem, &path(target))
+    }
+
+    fn resize_ext4(&mut self, target: &CStr, blocks: u64) -> Result<(), Errno> {
+        let target = path(target);
+        let call = Call::Resize {
+            target: target.display().to_string(),
+            blocks,
+        };
+        self.record(call, Operation::Resize, &target)
+    }
+
+    fn diagnostic(&mut self, message: &[u8]) {
+        let message = String::from_utf8_lossy(message).into_owned();
+        self.with(|state| state.calls.push(Call::Diagnostic(message)));
     }
 
     fn reread_partitions(&mut self, device: &CStr) -> Result<(), Errno> {

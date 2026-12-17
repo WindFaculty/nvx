@@ -14,7 +14,10 @@
 //!
 //! The guest agent serves one request at a time, and an agent is the one client of its
 //! connection: while an [`Agent`] holds a [`Connection`], the program sends and receives nothing
-//! on it. [`Agent::into_connection`] hands the connection back, where the agent left its stream.
+//! on it. [`Agent::set_resources`] asks it to change or read the guest's resources while it is
+//! idle, and [`Execution::request_resources`] does so while an execution runs, whose result is an
+//! [`ExecEvent::Resources`]. [`Agent::into_connection`] hands the connection back, where the agent
+//! left its stream.
 //!
 //! A program that boots the bundled guests names what it drives them through. [`compatibility`]
 //! joins [`BOOT_CONTRACT_VERSION`] and [`CONTROL_SESSION_PROTOCOL_VERSION`] into the
@@ -23,7 +26,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::session::{self, ControlSession, ExecEvent as SessionEvent, SessionError};
 use super::vm::{Connection, ConnectionErrorKind, io_kind};
@@ -37,8 +40,12 @@ mod workload;
 pub use super::artifacts::compatibility::{
     BOOT_CONTRACT_VERSION, CONTROL_SESSION_PROTOCOL_VERSION, compatibility,
 };
+pub use super::session::{
+    MemoryAction, MemoryChange, ResourceRejected, ResourceRequest, ResourceState, ServiceRejected,
+    ServiceReply, ServiceRequest, ServiceSpec, ServiceState,
+};
 pub use crate::protocol::exec::ResourceLimits;
-pub use boot::boot_command_line;
+pub use boot::{boot_command_line, boot_command_line_privileged};
 pub use execution::{ExecEvent, Execution, Outcome};
 pub use workload::{Environment, Workload};
 
@@ -196,6 +203,110 @@ impl Agent {
         Ok(Execution::new(self, request_id))
     }
 
+    /// Asks the guest agent to change how many CPUs the guest keeps online, to add and online or
+    /// take offline and remove a range of its memory blocks, or to read its resources, and waits
+    /// until `deadline` for the guest's state.
+    ///
+    /// The guest agent serves the request while it is idle. While an execution runs, a program
+    /// sends the request through [`Execution::request_resources`], whose result arrives as an
+    /// [`ExecEvent::Resources`]. A request that the guest agent refuses, such as one for more
+    /// CPUs than the guest has, fails with [`AgentErrorKind::Protocol`].
+    pub fn set_resources(
+        &mut self,
+        request: &ResourceRequest,
+        deadline: Instant,
+    ) -> Result<ResourceState, AgentError> {
+        self.settle(deadline)?;
+        self.call(|session| session.set_resources(request, deadline).map_err(Into::into))
+    }
+
+    /// Asks the guest agent to start the background service that `spec` describes, and waits
+    /// until `deadline` for its running state.
+    ///
+    /// The guest agent launches the service through the same workload path as an execution, in
+    /// the workload's credentials, root, environment, and namespaces, with its own
+    /// `service-<name>` cgroup and a 1 MiB ring log, without occupying the execution slot. A
+    /// request that the guest agent refuses, such as a duplicate running name or a ninth service,
+    /// fails with [`AgentErrorKind::Protocol`]. A spec that the protocol cannot carry fails with
+    /// [`AgentErrorKind::InvalidRequest`] before anything is sent.
+    pub fn start_service(
+        &mut self,
+        spec: &ServiceSpec,
+        deadline: Instant,
+    ) -> Result<ServiceState, AgentError> {
+        let reply = self.service(&ServiceRequest::Start(spec.clone()), deadline)?;
+        match reply {
+            ServiceReply::State(state) => Ok(state),
+            _ => Err(invalid_service_response()),
+        }
+    }
+
+    /// Asks the guest agent to stop the named service, sending `SIGTERM` and, after `grace`,
+    /// `SIGKILL`, and waits until `deadline` for the service's final state.
+    pub fn stop_service(
+        &mut self,
+        name: &str,
+        grace: Duration,
+        deadline: Instant,
+    ) -> Result<ServiceState, AgentError> {
+        let request = ServiceRequest::Stop {
+            name: name.to_owned(),
+            grace,
+        };
+        let reply = self.service(&request, deadline)?;
+        match reply {
+            ServiceReply::State(state) => Ok(state),
+            _ => Err(invalid_service_response()),
+        }
+    }
+
+    /// Returns every service that the guest agent manages, running or exited, and waits until
+    /// `deadline` for the list.
+    pub fn services(&mut self, deadline: Instant) -> Result<Vec<ServiceState>, AgentError> {
+        let reply = self.service(&ServiceRequest::List, deadline)?;
+        match reply {
+            ServiceReply::States(entries) => Ok(entries),
+            _ => Err(invalid_service_response()),
+        }
+    }
+
+    /// Returns at most `max_bytes` of the named service's ring log, and waits until `deadline`
+    /// for it.
+    pub fn service_log(
+        &mut self,
+        name: &str,
+        max_bytes: u32,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, AgentError> {
+        let request = ServiceRequest::Log {
+            name: name.to_owned(),
+            max_bytes,
+        };
+        let reply = self.service(&request, deadline)?;
+        match reply {
+            ServiceReply::Log(bytes) => Ok(bytes),
+            _ => Err(invalid_service_response()),
+        }
+    }
+
+    /// Sends `request` while no execution runs and returns the guest agent's reply.
+    fn service(
+        &mut self,
+        request: &ServiceRequest,
+        deadline: Instant,
+    ) -> Result<ServiceReply, AgentError> {
+        let (op, payload, max_bytes) = self.call(|_| {
+            session::encode_service(request)
+                .map_err(|error| AgentError::invalid_request(error.into_message()))
+        })?;
+        self.settle(deadline)?;
+        self.call(|session| {
+            session
+                .service(op, &payload, max_bytes, deadline)
+                .map_err(Into::into)
+        })
+    }
+
     /// Asks the guest agent to shut the VM down, and waits until `deadline` for its
     /// acknowledgement.
     ///
@@ -206,28 +317,33 @@ impl Agent {
         self.call(|session| session.stop(deadline).map_err(Into::into))
     }
 
-    /// Discards what remains of the execution that the program dropped, so that its frames do not
-    /// answer the next request, once the guest agent reported its end.
+    /// Discards what remains of the execution that the program dropped, and the replies of
+    /// resources requests that its executions sent but that did not arrive, so that its frames
+    /// do not answer the next request, once the guest agent reported its end.
     ///
     /// A timeout leaves the execution abandoned for the next call to settle.
     fn settle(&mut self, deadline: Instant) -> Result<(), AgentError> {
-        let Some(abandoned) = self.abandoned else {
-            return Ok(());
-        };
-        self.call(|session| {
-            if !abandoned.cancel_sent {
-                session.cancel_exec(abandoned.request_id, deadline)?;
-            }
-            loop {
-                match session.next_exec_event(abandoned.request_id, Some(deadline))? {
-                    SessionEvent::Exit { .. } | SessionEvent::Rejected { .. } => return Ok(()),
-                    SessionEvent::Stdout(_)
-                    | SessionEvent::Stderr(_)
-                    | SessionEvent::Acknowledged(_) => {}
+        if let Some(abandoned) = self.abandoned {
+            self.call(|session| {
+                if !abandoned.cancel_sent {
+                    session.cancel_exec(abandoned.request_id, deadline)?;
                 }
-            }
-        })?;
-        self.abandoned = None;
+                loop {
+                    match session.next_exec_event(abandoned.request_id, Some(deadline))? {
+                        SessionEvent::Exit { .. } | SessionEvent::Rejected { .. } => return Ok(()),
+                        SessionEvent::Stdout(_)
+                        | SessionEvent::Stderr(_)
+                        | SessionEvent::Acknowledged(_)
+                        | SessionEvent::Resources(_)
+                        | SessionEvent::Service(_) => {}
+                    }
+                }
+            })?;
+            self.abandoned = None;
+        }
+        if self.session.has_pending_resources() || self.session.has_pending_services() {
+            self.call(|session| session.discard_pending(deadline).map_err(Into::into))?;
+        }
         Ok(())
     }
 
@@ -250,6 +366,14 @@ impl fmt::Debug for Agent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Agent").finish_non_exhaustive()
     }
+}
+
+/// Returns the failure of a guest agent reply that does not match the service request.
+fn invalid_service_response() -> AgentError {
+    AgentError::new(
+        AgentErrorKind::Protocol,
+        "the guest agent returned an invalid service response",
+    )
 }
 
 /// Classification of an [`AgentError`].

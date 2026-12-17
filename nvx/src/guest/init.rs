@@ -450,6 +450,8 @@ pub(crate) struct ExecRequest {
     pub(crate) uid: u32,
     /// Real, effective, and saved group ID.
     pub(crate) gid: u32,
+    /// Opt-in root workload (identity 0:0, capabilities kept); false drops them as usual.
+    pub(crate) root_workload: bool,
     /// How long the leader may run.
     pub(crate) timeout: Option<Duration>,
     /// A pipe for streaming input, or the null device.
@@ -470,6 +472,8 @@ impl ExecRequest {
             || self.directory.as_bytes().first() != Some(&b'/')
             || self.uid == u32::MAX
             || self.gid == u32::MAX
+            || (self.root_workload && (self.uid != 0 || self.gid != 0))
+            || (!self.root_workload && (self.uid == 0 || self.gid == 0))
         {
             return Err(Errno::EINVAL.into());
         }
@@ -533,7 +537,12 @@ impl Exec {
         let mut spec = sys::ChildSpec::new(request.program, request.arguments);
         spec.set_environment(request.environment);
         spec.set_directory(request.directory);
-        spec.set_workload(request.uid, request.gid, request.isolate);
+        spec.set_workload(
+            request.uid,
+            request.gid,
+            request.isolate,
+            request.root_workload,
+        );
         if let Some(path) = request.search_path {
             spec.set_search_path(path);
         }
@@ -772,6 +781,15 @@ impl Exec {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
             .filter(|_| self.status.is_none() && !self.status_lost && self.cause.is_none())
+    }
+
+    /// Sends `signal` to the execution's process group through its retained group identifier.
+    pub(crate) fn signal_group(&self, signal: i32) -> Result<(), Errno> {
+        match sys::signal_through_pidfd(self.group.borrowed(), signal, true) {
+            // A kernel before Linux 6.9 cannot signal a process group through a pidfd.
+            Err(Errno::EINVAL) => sys::signal_process_group(self.leader, signal),
+            result => result,
+        }
     }
 
     /// Ends the execution and kills its process group.
@@ -1115,6 +1133,7 @@ fn fresh_capture_control(command_line: &[u8]) -> Result<Option<PathBuf>, String>
                 | b"nvx_maps"
                 | b"nvx_share"
                 | b"nvx_identity"
+                | b"nvx_workload_root"
                 | b"nvx_workload_account"
                 | b"nvx_entrypoint"
                 | b"nvx_arg"
@@ -1207,7 +1226,7 @@ fn ended(name: &str, process: ProcessId, status: ChildStatus) -> String {
 
 /// Writes `line` to the console device `console`, which it opens for the line without making it
 /// the process's controlling terminal, or to standard error if it cannot.
-fn write_console(console: &CStr, line: &[u8]) {
+pub(crate) fn write_console(console: &CStr, line: &[u8]) {
     let flags = OpenFlags::O_WRONLY | OpenFlags::O_NOCTTY | OpenFlags::O_CLOEXEC;
     let written =
         sys::open(console, flags, Mode::empty()).and_then(|console| console.write_all(line));

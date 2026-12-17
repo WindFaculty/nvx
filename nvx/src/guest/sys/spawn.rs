@@ -135,8 +135,9 @@ pub(crate) struct ChildSpec {
     /// Whether the child gives every signal its default disposition, and blocks none, before its
     /// program runs.
     reset_signals: bool,
-    /// The identity of an init workload.
-    workload: Option<(u32, u32)>,
+    /// The identity of an init workload: UID, GID, and whether it runs as an opt-in
+    /// root workload (keeping its capabilities).
+    workload: Option<(u32, u32, bool)>,
     /// Whether the workload starts as PID 1 in new PID, mount and UTS namespaces.
     isolate: bool,
     /// Test-only outcome of the credential system calls, which the child then skips:
@@ -193,8 +194,9 @@ impl ChildSpec {
     }
 
     /// Gives a workload its identity, process group, reset signals and requested namespaces.
-    pub(crate) fn set_workload(&mut self, uid: u32, gid: u32, isolate: bool) {
-        self.workload = Some((uid, gid));
+    /// `root_workload` is the opt-in root mode: keep capabilities instead of dropping them.
+    pub(crate) fn set_workload(&mut self, uid: u32, gid: u32, isolate: bool, root_workload: bool) {
+        self.workload = Some((uid, gid, root_workload));
         self.isolate = isolate;
         self.process_group = true;
         self.reset_signals = true;
@@ -292,7 +294,7 @@ pub(crate) struct PreparedChild {
     /// Whether the child resets its signals before its program runs.
     reset_signals: bool,
     /// The identity of an init workload, whose priority is reset before it takes it.
-    workload: Option<(u32, u32)>,
+    workload: Option<(u32, u32, bool)>,
     /// Whether the child starts in new PID, mount and UTS namespaces.
     isolate: bool,
     /// Reader of the launch report, which the caller receives.
@@ -558,8 +560,8 @@ impl PreparedChild {
             // SAFETY: as above.
             unsafe { fail(report, LaunchStage::PrivateProc, error) }
         }
-        if let Some((uid, gid)) = self.workload
-            && let Err((stage, error)) = self.take_workload(uid, gid)
+        if let Some((uid, gid, root_workload)) = self.workload
+            && let Err((stage, error)) = self.take_workload(uid, gid, root_workload)
         {
             // SAFETY: as above.
             unsafe { fail(report, stage, error) }
@@ -621,13 +623,18 @@ impl PreparedChild {
     }
 
     /// Resets priority before taking a plain workload's identity, without allocating.
-    fn take_workload(&self, uid: u32, gid: u32) -> Result<(), (LaunchStage, Errno)> {
+    fn take_workload(
+        &self,
+        uid: u32,
+        gid: u32,
+        root_workload: bool,
+    ) -> Result<(), (LaunchStage, Errno)> {
         #[cfg(test)]
         if let Some(simulated) = self.simulated_credentials {
             return simulated.map_or(Ok(()), |error| Err((LaunchStage::Identity, error)));
         }
         reset_workload_priority().map_err(|error| (LaunchStage::Identity, error))?;
-        super::entry::take_workload_identity(uid, gid)
+        super::entry::take_workload_identity(uid, gid, root_workload)
     }
 
     /// Places the standard streams.

@@ -140,12 +140,25 @@ impl Tokens {
         let [uid, gid] = ids[..] else {
             return Err(Error::unsupported("nvx_identity must be UID:GID"));
         };
+        // Root workload is opt-in only: `nvx_workload_root=1` beside exactly `0:0`.
+        // Every other boot keeps refusing a zero ID, as before.
+        let root_workload = match parameter(command_line, b"nvx_workload_root")? {
+            None => false,
+            Some(b"1") => true,
+            Some(_) => {
+                return Err(Error::unsupported("nvx_workload_root must be 1"));
+            }
+        };
         let id = |bytes| {
             super::parse_decimal(bytes)
-                .filter(|&value| value != 0 && value < u64::from(u32::MAX))
+                .filter(|&value| value < u64::from(u32::MAX))
                 .map(|value| value as u32)
-                .ok_or_else(|| Error::unsupported("nvx_identity needs nonzero decimal IDs"))
+                .ok_or_else(|| Error::unsupported("nvx_identity needs decimal IDs"))
         };
+        let identity = (id(uid)?, id(gid)?);
+        if (identity.0 == 0 || identity.1 == 0) && !(root_workload && identity == (0, 0)) {
+            return Err(Error::unsupported("nvx_identity needs nonzero decimal IDs"));
+        }
         let create_account = match parameter(command_line, b"nvx_workload_account")? {
             None => false,
             Some(b"create") => true,
@@ -164,7 +177,7 @@ impl Tokens {
             dns: cmdline::dns_server(command_line).map_err(protocol_error)?,
             filesystem,
             table,
-            identity: (id(uid)?, id(gid)?),
+            identity,
             create_account,
             control: Path::new("/dev").join(OsStr::from_bytes(control)),
         })

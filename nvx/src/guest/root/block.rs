@@ -39,6 +39,13 @@ const EXT4_SUPERBLOCK: u64 = 1024;
 const EXT4_MAGIC_RANGE: std::ops::Range<usize> = 0x38..0x3A;
 /// The ext4 superblock's magic number.
 const EXT4_MAGIC: u16 = 0xEF53;
+/// The range of the ext4 superblock's low 32 bits of its block count, a little-endian `u32`.
+const EXT4_BLOCKS_COUNT_LO_RANGE: std::ops::Range<usize> = 0x04..0x08;
+/// The range of the ext4 superblock's logarithm of its block size divided by 1024, a
+/// little-endian `u32`: its block size is `1024 << s_log_block_size`.
+const EXT4_LOG_BLOCK_SIZE_RANGE: std::ops::Range<usize> = 0x18..0x1C;
+/// The range of the ext4 superblock's blocks per group, a little-endian `u32`.
+const EXT4_BLOCKS_PER_GROUP_RANGE: std::ops::Range<usize> = 0x20..0x24;
 /// The range of the ext4 superblock's compatible feature flags, a little-endian `u32`.
 const EXT4_COMPAT_RANGE: std::ops::Range<usize> = 0x5C..0x60;
 /// The compatible feature flag of an ext4 file system that has a journal, `has_journal`.
@@ -49,6 +56,16 @@ const EXT4_INCOMPAT_RANGE: std::ops::Range<usize> = 0x60..0x64;
 /// `needs_recovery`, which the kernel sets while it has the file system mounted writable, and
 /// clears once it unmounts it cleanly.
 const EXT4_NEEDS_RECOVERY: u32 = 0x0004;
+/// The incompatible feature flag of an ext4 file system with 64-bit block numbers, `64bit`.
+const EXT4_64BIT: u32 = 0x0080;
+/// The range of the ext4 superblock's high 32 bits of its block count, a little-endian `u32`,
+/// which is present when `64bit` is set.
+const EXT4_BLOCKS_COUNT_HI_RANGE: std::ops::Range<usize> = 0x150..0x154;
+/// The largest exponent of an ext4 block size that the kernel supports: 6, a block size of
+/// 64 KiB.
+const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
+/// The sectors of a block device that sysfs's `size` attribute counts: each is 512 bytes.
+const SECTOR_BYTES: u64 = 512;
 
 /// The features of an ext4 file system that the root checks, from its superblock's feature
 /// flags.
@@ -58,6 +75,17 @@ pub(super) struct Ext4Features {
     pub(super) journal: bool,
     /// Whether its journal needs a recovery.
     pub(super) recovery: bool,
+}
+
+/// The size and block count of an ext4 file system, from its superblock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ext4Geometry {
+    /// The file system's block size, in bytes.
+    pub(super) block_size: u64,
+    /// The number of blocks in the file system.
+    pub(super) blocks_count: u64,
+    /// The number of blocks in each of the file system's block groups.
+    pub(super) blocks_per_group: u64,
 }
 
 /// Finds the block device of `role` that the VMM attached at `device`'s MMIO window, polling
@@ -328,6 +356,81 @@ pub(super) fn erofs_uuid(device: &Path) -> io::Result<Option<Uuid>> {
             .try_into()
             .expect("a UUID is 16 bytes"),
     )))
+}
+
+/// Returns the size in bytes of the block device whose node is `device`, from sysfs's `size`
+/// attribute, which counts 512-byte sectors.
+pub(super) fn device_size(paths: &Paths, device: &Path) -> io::Result<u64> {
+    let name = device
+        .file_name()
+        .ok_or_else(|| io::Error::from(sys::Errno::EINVAL))?;
+    let sectors = fs::read(paths.sys.join("class/block").join(name).join("size"))
+        .and_then(|text| parse_count(&text))?;
+    sectors
+        .checked_mul(SECTOR_BYTES)
+        .ok_or_else(|| io::Error::from(sys::Errno::EOVERFLOW))
+}
+
+/// Returns the block count to which the mounted ext4 file system on the block device `device`
+/// should grow, when the device holds at least one more block group than the file system, or
+/// `None` if the device holds no ext4 superblock or needs no growth.
+pub(super) fn ext4_growth(paths: &Paths, device: &Path) -> io::Result<Option<u64>> {
+    let Some(geometry) = ext4_geometry(device)? else {
+        return Ok(None);
+    };
+    let device_blocks = device_size(paths, device)? / geometry.block_size;
+    if device_blocks > geometry.blocks_count
+        && device_blocks - geometry.blocks_count >= geometry.blocks_per_group
+    {
+        Ok(Some(device_blocks))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Reads the geometry of the ext4 file system on the block device `device` from its superblock,
+/// and reads nothing else, or returns `None` if the device holds no ext4 superblock.
+pub(super) fn ext4_geometry(device: &Path) -> io::Result<Option<Ext4Geometry>> {
+    let Some(superblock) =
+        read_superblock::<{ EXT4_BLOCKS_COUNT_HI_RANGE.end }>(device, EXT4_SUPERBLOCK)?
+    else {
+        return Ok(None);
+    };
+    let magic = u16::from_le_bytes(
+        superblock[EXT4_MAGIC_RANGE]
+            .try_into()
+            .expect("the magic number is two bytes"),
+    );
+    if magic != EXT4_MAGIC {
+        return Ok(None);
+    }
+    let number = |range: std::ops::Range<usize>| {
+        u32::from_le_bytes(
+            superblock[range]
+                .try_into()
+                .expect("the number is four bytes"),
+        )
+    };
+    let log_block_size = number(EXT4_LOG_BLOCK_SIZE_RANGE);
+    if log_block_size > EXT4_MAX_LOG_BLOCK_SIZE {
+        return Err(io::Error::from(sys::Errno::EPROTO));
+    }
+    let block_size = 1024_u64 << log_block_size;
+    let blocks_count = u64::from(number(EXT4_BLOCKS_COUNT_LO_RANGE))
+        | if number(EXT4_INCOMPAT_RANGE) & EXT4_64BIT != 0 {
+            u64::from(number(EXT4_BLOCKS_COUNT_HI_RANGE)) << 32
+        } else {
+            0
+        };
+    let blocks_per_group = u64::from(number(EXT4_BLOCKS_PER_GROUP_RANGE));
+    if blocks_per_group == 0 {
+        return Err(io::Error::from(sys::Errno::EPROTO));
+    }
+    Ok(Some(Ext4Geometry {
+        block_size,
+        blocks_count,
+        blocks_per_group,
+    }))
 }
 
 /// Reads the features of the ext4 file system on the block device `device` that the root checks,

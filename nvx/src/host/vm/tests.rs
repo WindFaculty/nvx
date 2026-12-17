@@ -72,6 +72,8 @@ fn the_reserved_names_are_the_documented_ones_and_leave_the_openvmm_prefix_to_op
         CONTROL,
         CONSOLE,
         RESTORE_READY,
+        MANAGEMENT,
+        VSOCK,
         OPENVMM,
         KEY_FILE,
         DESCRIPTION_FILE,
@@ -87,6 +89,8 @@ fn the_reserved_names_are_the_documented_ones_and_leave_the_openvmm_prefix_to_op
             "control.sock",
             "console.sock",
             "restore-ready.sock",
+            "openvmm-mgmt.sock",
+            "vsock.sock",
             "openvmm",
             "key.bin",
             "snapshot.json",
@@ -121,6 +125,9 @@ fn cold_config() -> VmConfig {
         network: None,
         filesystem: None,
         console: ConsoleAttachment::Listener,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             memory_capacity_mib: None,
             command_line: "nvx_entrypoint=/bin/sh nvx_arg=-c nvx_arg=exit".to_owned(),
@@ -422,6 +429,155 @@ fn capture_resources_not_the_vms_cold_resources_determine_the_launch() {
                 "nvx_sandbox=1"
             })]
         );
+    }
+}
+
+#[test]
+fn cold_creation_renders_management_and_vsock_paths_and_saves_them() {
+    let (_directory, vm) = vm_dir();
+    let mut config = cold_config();
+    config.management = true;
+    config.vsock = true;
+    let prepared = create(&cold_runtime(), &config, None, &vm).unwrap();
+    let outputs = prepared.outputs();
+    let expected_management = vm.path().join("openvmm-mgmt.sock");
+    let expected_vsock = vm.path().join("vsock.sock");
+    assert_eq!(
+        outputs.management.as_deref(),
+        Some(expected_management.as_path())
+    );
+    assert_eq!(outputs.vsock.as_deref(), Some(expected_vsock.as_path()));
+    let rpc = expected_management.display().to_string();
+    assert_eq!(
+        argument_values(prepared.arguments(), "--microvm-management"),
+        [OsStr::new(&rpc)]
+    );
+    assert_eq!(
+        argument_values(prepared.arguments(), "--virtio-vsock-path"),
+        [expected_vsock.as_os_str()]
+    );
+    let saved = SavedVm {
+        vm_dir: vm.clone(),
+        endpoint: outputs.endpoint.clone(),
+        capability: *prepared.capability().as_bytes(),
+        process: ProcessRef {
+            pid: u32::MAX,
+            start_time: u64::MAX,
+            boot: crate::host::process::BootId::from_bytes([0xa5; 16]),
+        },
+        runtime: cold_runtime().identity,
+        management: outputs.management.clone(),
+        vsock: outputs.vsock.clone(),
+    };
+    assert_eq!(
+        saved.vsock_host_path(4242),
+        Some(vm.path().join("vsock.sock_4242"))
+    );
+    let unmanaged = SavedVm {
+        management: None,
+        vsock: None,
+        ..saved
+    };
+    let error = unmanaged
+        .query_memory(Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("management"), "{error}");
+    let error = unmanaged
+        .set_expansion_plugged(128 << 20, Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(unmanaged.vsock_host_path(4242), None);
+}
+
+#[test]
+fn cold_creation_with_a_socket_directory_creates_it_and_saves_short_paths() {
+    let (directory, vm) = vm_dir();
+    let sockets = directory.path().join("sockets");
+    let mut config = cold_config();
+    config.management = true;
+    config.vsock = true;
+    config.socket_directory = Some(sockets.clone());
+    let prepared = create(&cold_runtime(), &config, None, &vm).unwrap();
+    assert!(sockets.is_dir());
+    let outputs = prepared.outputs();
+    let (management, vsock) = crate::host::vm_directory::socket_paths(vm.path(), Some(&sockets));
+    assert_eq!(outputs.management.as_deref(), Some(management.as_path()));
+    assert_eq!(outputs.vsock.as_deref(), Some(vsock.as_path()));
+    assert_eq!(
+        argument_values(prepared.arguments(), "--microvm-management"),
+        [management.as_os_str()]
+    );
+    assert_eq!(
+        argument_values(prepared.arguments(), "--virtio-vsock-path"),
+        [vsock.as_os_str()]
+    );
+    let saved = SavedVm {
+        vm_dir: vm.clone(),
+        endpoint: outputs.endpoint.clone(),
+        capability: *prepared.capability().as_bytes(),
+        process: ProcessRef {
+            pid: u32::MAX,
+            start_time: u64::MAX,
+            boot: crate::host::process::BootId::from_bytes([0xa5; 16]),
+        },
+        runtime: cold_runtime().identity,
+        management: outputs.management.clone(),
+        vsock: outputs.vsock.clone(),
+    };
+    assert_eq!(
+        saved.vsock_host_path(4242),
+        Some(vmm::vsock_host_path(&vsock, 4242))
+    );
+}
+
+#[test]
+fn a_deep_vm_directory_needs_a_socket_directory_for_a_fitting_management_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = (1..=100)
+        .map(|length| directory.path().join("x".repeat(length)))
+        .find(|path| {
+            let control = path.join("control.sock");
+            let management = path.join("openvmm-mgmt.sock");
+            control.to_str().unwrap().len() < 108 && management.to_str().unwrap().len() >= 108
+        })
+        .expect("a VM directory length between control and management socket limits");
+    create_private_dir(&path).unwrap();
+    let vm = VmDir::open(&path).unwrap();
+    let mut config = cold_config();
+    config.management = true;
+    let error = create(&cold_runtime(), &config, None, &vm).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("108"), "{error}");
+    config.socket_directory = Some(directory.path().join("s"));
+    let prepared = create(&cold_runtime(), &config, None, &vm).unwrap();
+    assert!(directory.path().join("s").is_dir());
+    let management = prepared.outputs().management.as_deref().unwrap();
+    assert!(management.to_str().unwrap().len() < 108);
+    assert_eq!(
+        argument_values(prepared.arguments(), "--microvm-management"),
+        [management.as_os_str()]
+    );
+}
+
+#[test]
+fn cold_creation_refuses_long_management_and_vsock_sockets_before_creating_outputs() {
+    for (management, vsock, expected) in [
+        (true, false, "management socket"),
+        (false, true, "virtio-vsock base path"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("x".repeat(90));
+        create_private_dir(&path).unwrap();
+        let vm = VmDir::open(&path).unwrap();
+        let mut config = cold_config();
+        config.management = management;
+        config.vsock = vsock;
+        let error = create(&cold_runtime(), &config, None, &vm).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{expected}: {error}");
+        assert!(error.to_string().contains("108"), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     }
 }
 

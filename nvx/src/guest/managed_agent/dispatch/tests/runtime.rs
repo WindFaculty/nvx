@@ -245,6 +245,8 @@ fn prelaunch_termination(helper_ends: bool) {
     let mut system = TestSystem::new(Paths::default());
     let config =
         AgentConfig::layered(b"nvx_identity=1000:1000", c"workload".into(), c"/".into()).unwrap();
+    let mut boot_memory = super::super::super::resources::BootMemory::default();
+    let mut services = super::super::super::service::Services::new();
     let error = super::super::super::exec::run(
         &mut system,
         &mut session,
@@ -252,6 +254,8 @@ fn prelaunch_termination(helper_ends: bool) {
         request.request_id,
         &execution,
         &mut None,
+        &mut boot_memory,
+        &mut services,
     )
     .err();
     drop(session);

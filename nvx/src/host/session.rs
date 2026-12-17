@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::process::{BootId, ProcessRef};
 use super::transport::{self, HostConnection, HostConnectionError, Transport};
@@ -132,6 +132,273 @@ fn connect_failure(error: Error) -> SessionError {
     }
 }
 
+/// The memory change that a resources request asks the guest to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryAction {
+    /// Add the blocks of the range and bring them online.
+    Add,
+    /// Take the blocks of the range offline and remove them.
+    Remove,
+}
+
+/// A guest physical memory range and the action to apply to its blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryChange {
+    /// The first guest physical address of the range.
+    pub base: u64,
+    /// The length of the range in bytes.
+    pub size: u64,
+    /// What to do with the range's blocks.
+    pub action: MemoryAction,
+}
+
+impl MemoryChange {
+    /// Returns the change of the guest physical range `[base, base + size)` with `action`.
+    pub const fn new(base: u64, size: u64, action: MemoryAction) -> Self {
+        Self { base, size, action }
+    }
+}
+
+/// A request to change how many CPUs the guest keeps online, to change a guest physical memory
+/// range, or to read its resources.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResourceRequest {
+    /// The number of CPUs to keep online, or `None` to read the guest's resources without
+    /// changing them. The wire format has no other way to say "read", so `Some(0)` reads too.
+    pub online_cpus: Option<u32>,
+    /// The memory range to add and online or to take offline and remove, or `None` to leave the
+    /// guest's memory alone.
+    pub memory: Option<MemoryChange>,
+}
+
+impl ResourceRequest {
+    /// Returns a request to keep `online_cpus` CPUs online, or to read the guest's resources
+    /// without changing them for `None`.
+    pub const fn new(online_cpus: Option<u32>) -> Self {
+        Self {
+            online_cpus,
+            memory: None,
+        }
+    }
+
+    /// Returns this request with the memory change `memory` added.
+    pub const fn with_memory(mut self, memory: MemoryChange) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+}
+
+/// The guest's resources, as the guest agent reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResourceState {
+    /// The number of CPUs that are online now.
+    pub online_cpus: u32,
+    /// The number of CPUs that the guest can have online.
+    pub possible_cpus: u32,
+    /// The guest's total memory, in KiB.
+    pub mem_total_kib: u64,
+    /// The guest's available memory, in KiB.
+    pub mem_available_kib: u64,
+    /// The guest's memory block size, in bytes, as a version 2 reply reports it.
+    pub memory_block_size: Option<u64>,
+    /// The number of online memory blocks beyond the guest's boot memory, as a version 2 reply
+    /// reports it.
+    pub hotplugged_blocks_online: Option<u32>,
+}
+
+impl ResourceState {
+    /// Returns the state with `online_cpus` of the guest's `possible_cpus` CPUs online and the
+    /// given total and available memory, in KiB.
+    pub const fn new(
+        online_cpus: u32,
+        possible_cpus: u32,
+        mem_total_kib: u64,
+        mem_available_kib: u64,
+    ) -> Self {
+        Self {
+            online_cpus,
+            possible_cpus,
+            mem_total_kib,
+            mem_available_kib,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        }
+    }
+}
+
+/// A resources request that the guest agent refused while an execution runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResourceRejected {
+    /// The guest's error number.
+    pub status: i32,
+    /// The error category, such as `invalid-request` or `resources-failed` (with `:<blocks>`
+    /// appended when a memory removal stopped after that many blocks), truncated to 64
+    /// characters.
+    pub category: String,
+}
+
+impl ResourceRejected {
+    /// Returns a refusal with `status` and `category`.
+    pub fn new(status: i32, category: impl Into<String>) -> Self {
+        Self {
+            status,
+            category: category.into(),
+        }
+    }
+}
+
+/// A background service that a [`ServiceSpec`] describes: a name, a shell command, an optional
+/// working directory, and extra environment entries.
+///
+/// The guest agent runs the command with `/bin/sh -c`, in the workload's identity and namespaces,
+/// with its own `service-<name>` cgroup and a 1 MiB ring log of standard output and error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceSpec {
+    /// Service name: 1 to 32 bytes of `[a-z0-9-]`.
+    pub name: String,
+    /// The shell command that `/bin/sh -c` runs.
+    pub command: String,
+    /// The absolute guest working directory, or `None` for `/`.
+    pub cwd: Option<String>,
+    /// Extra environment entries layered over the guest agent's workload defaults.
+    pub env: Vec<(String, String)>,
+}
+
+impl ServiceSpec {
+    /// Returns a service spec that runs `command` with `/bin/sh -c` from `/` in the agent's
+    /// default environment.
+    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// Returns this spec with working directory `cwd`.
+    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Returns this spec with one more environment entry.
+    pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Returns this spec with `env` added to its environment entries.
+    pub fn with_envs(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.env.extend(env);
+        self
+    }
+}
+
+/// A service's state, as the guest agent reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceState {
+    /// The service's name.
+    pub name: String,
+    /// Whether the service's process runs.
+    pub running: bool,
+    /// The process ID while it runs.
+    pub pid: Option<u32>,
+    /// The exit code when the process exited normally.
+    pub exit_code: Option<i32>,
+    /// The signal number when a signal ended the process.
+    pub signal: Option<i32>,
+}
+
+/// A service request that a program may send to the guest agent, directly while it is idle or
+/// through [`Execution::request_service`](super::agent::Execution::request_service) while a
+/// workload runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceRequest {
+    /// Start a service with this specification.
+    Start(ServiceSpec),
+    /// Stop the named service, sending `SIGTERM`, then `SIGKILL` after `grace`.
+    Stop {
+        /// The service name.
+        name: String,
+        /// Grace between `SIGTERM` and `SIGKILL`; [`Duration::ZERO`] selects the guest agent's
+        /// default of 5 seconds.
+        grace: Duration,
+    },
+    /// List every service that the guest agent manages.
+    List,
+    /// Read the last `max_bytes` of the named service's ring log, at most 1 MiB.
+    Log {
+        /// The service name.
+        name: String,
+        /// Maximum bytes to return.
+        max_bytes: u32,
+    },
+}
+
+impl ServiceRequest {
+    /// Returns a request to start `spec`.
+    pub const fn start(spec: ServiceSpec) -> Self {
+        Self::Start(spec)
+    }
+
+    /// Returns a request to stop `name` after `grace` between `SIGTERM` and `SIGKILL`.
+    pub fn stop(name: impl Into<String>, grace: Duration) -> Self {
+        Self::Stop {
+            name: name.into(),
+            grace,
+        }
+    }
+
+    /// Returns a request to list all services.
+    pub const fn list() -> Self {
+        Self::List
+    }
+
+    /// Returns a request to read at most `max_bytes` of the log of `name`.
+    pub fn log(name: impl Into<String>, max_bytes: u32) -> Self {
+        Self::Log {
+            name: name.into(),
+            max_bytes,
+        }
+    }
+}
+
+/// The guest agent's reply to a [`ServiceRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceReply {
+    /// The state of one service, answering start or stop.
+    State(ServiceState),
+    /// All managed services, answering list.
+    States(Vec<ServiceState>),
+    /// The requested bytes of a service's log, answering log.
+    Log(Vec<u8>),
+}
+
+/// A service request that the guest agent refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServiceRejected {
+    /// The guest's error number.
+    pub status: i32,
+    /// The error category, such as `invalid-request`, `service-exists`, `service-limit`,
+    /// `service-not-found`, `service-failed`, or `busy`, truncated to 64 characters.
+    pub category: String,
+}
+
+impl ServiceRejected {
+    /// Returns a refusal with `status` and `category`.
+    pub fn new(status: i32, category: impl Into<String>) -> Self {
+        Self {
+            status,
+            category: category.into(),
+        }
+    }
+}
+
 /// Event observed while an execution runs.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExecEvent {
@@ -142,6 +409,10 @@ pub(crate) enum ExecEvent {
     /// The guest agent wrote this many more bytes of the standard input into the workload's,
     /// which leave the window.
     Acknowledged(u32),
+    /// The guest agent answered a resources request: the guest's state, or its refusal.
+    Resources(Result<ResourceState, ResourceRejected>),
+    /// The guest agent answered a service request: its reply, or its refusal.
+    Service(Result<ServiceReply, ServiceRejected>),
     /// The workload ended.
     Exit {
         /// How it ended.
@@ -172,6 +443,200 @@ pub(crate) struct ControlSession {
     /// The bytes of the running execution's standard input that the host sent and the guest agent
     /// has not acknowledged, at most [`STDIN_WINDOW`].
     unacknowledged: u32,
+    /// Request IDs of resources requests whose replies have not arrived yet.
+    resource_requests: Vec<u64>,
+    /// Service requests whose replies have not arrived yet.
+    service_requests: Vec<PendingService>,
+}
+
+/// A service request sent while an execution runs whose reply has not arrived yet.
+struct PendingService {
+    /// The request ID that its reply carries.
+    request_id: u64,
+    /// The collector of one or more reply frames.
+    collector: ServiceCollector,
+}
+
+/// Collects the one or more `READY` frames of a service reply.
+struct ServiceCollector {
+    /// The operation that the reply must echo.
+    op: u16,
+    /// The requested log bound, for a log request.
+    max_bytes: Option<u32>,
+    /// The log accumulated so far, with its total length.
+    log: Option<(u32, Vec<u8>)>,
+}
+
+/// One decoded service reply frame, either complete or waiting for more log chunks.
+type CollectedService = Option<Result<ServiceReply, ServiceRejected>>;
+
+impl ServiceCollector {
+    /// Returns a collector for the reply of operation `op`.
+    fn new(op: u16, max_bytes: Option<u32>) -> Self {
+        Self {
+            op,
+            max_bytes,
+            log: None,
+        }
+    }
+
+    /// Processes one reply frame, returning the complete reply or refusal when the request is
+    /// answered, or `None` while a log reply awaits more frames.
+    fn frame(&mut self, frame: Frame<'_>) -> Result<CollectedService, SessionError> {
+        match frame {
+            Frame::Error { status, category } => Ok(Some(Err(ServiceRejected {
+                status,
+                category: error_category(category),
+            }))),
+            // A guest agent that predates service requests refuses one that arrives while an
+            // execution runs as it refuses any other request then.
+            Frame::Busy => Ok(Some(Err(ServiceRejected {
+                status: 16, // EBUSY
+                category: "busy".to_owned(),
+            }))),
+            Frame::Ready {
+                version: v2::VERSION,
+                activation,
+            } => {
+                let (op, reply) = protocol::decode_service_reply(activation).map_err(|error| {
+                    SessionError::Protocol(format!(
+                        "the guest agent's service reply is invalid: {error}"
+                    ))
+                })?;
+                if op != self.op {
+                    return Err(SessionError::Protocol(
+                        "the guest agent returned an invalid service response".to_owned(),
+                    ));
+                }
+                match reply {
+                    protocol::ServiceReplyPayload::State(entry)
+                        if matches!(op, protocol::SERVICE_OP_START | protocol::SERVICE_OP_STOP) =>
+                    {
+                        Ok(Some(Ok(ServiceReply::State(service_state(entry)))))
+                    }
+                    protocol::ServiceReplyPayload::List(entries)
+                        if op == protocol::SERVICE_OP_LIST =>
+                    {
+                        Ok(Some(Ok(ServiceReply::States(
+                            entries.into_iter().map(service_state).collect(),
+                        ))))
+                    }
+                    protocol::ServiceReplyPayload::Log {
+                        total_len,
+                        offset,
+                        bytes,
+                    } if op == protocol::SERVICE_OP_LOG => {
+                        if self.max_bytes.is_some_and(|max| total_len > max) {
+                            return Err(SessionError::Protocol(
+                                "the guest agent's service reply is invalid: the log exceeds the \
+                                 requested length"
+                                    .to_owned(),
+                            ));
+                        }
+                        let (expected_total, accumulated) = match &mut self.log {
+                            Some((total, accumulated)) => (*total, accumulated),
+                            None => {
+                                if offset != 0 {
+                                    return Err(SessionError::Protocol(
+                                        "the guest agent's service reply is invalid: the log \
+                                         starts past its beginning"
+                                            .to_owned(),
+                                    ));
+                                }
+                                self.log = Some((total_len, Vec::new()));
+                                let (total, accumulated) =
+                                    self.log.as_mut().expect("the log entry was just created");
+                                (*total, accumulated)
+                            }
+                        };
+                        if expected_total != total_len
+                            || usize::try_from(offset).ok() != Some(accumulated.len())
+                        {
+                            return Err(SessionError::Protocol(
+                                "the guest agent's service reply is invalid: the log chunks are \
+                                 not contiguous"
+                                    .to_owned(),
+                            ));
+                        }
+                        accumulated.extend_from_slice(&bytes);
+                        if accumulated.len() == usize::try_from(total_len).unwrap_or(usize::MAX) {
+                            let (_, bytes) = self.log.take().expect("the log entry is present");
+                            Ok(Some(Ok(ServiceReply::Log(bytes))))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    _ => Err(SessionError::Protocol(
+                        "the guest agent returned an invalid service response".to_owned(),
+                    )),
+                }
+            }
+            Frame::Ready { version, .. } => Err(SessionError::Protocol(format!(
+                "the guest agent speaks NVXC version {version}, not version {}",
+                v2::VERSION
+            ))),
+            _ => Err(SessionError::Protocol(
+                "the guest agent returned an invalid service response".to_owned(),
+            )),
+        }
+    }
+}
+
+/// Converts a protocol service entry into the public service state.
+fn service_state(entry: protocol::ServiceEntry) -> ServiceState {
+    match entry.status {
+        protocol::ServiceStatus::Running { pid, .. } => ServiceState {
+            name: entry.name,
+            running: true,
+            pid: Some(pid),
+            exit_code: None,
+            signal: None,
+        },
+        protocol::ServiceStatus::Exited { exit_code, signal } => ServiceState {
+            name: entry.name,
+            running: false,
+            pid: None,
+            exit_code,
+            signal,
+        },
+    }
+}
+
+/// Encodes a public service request into its operation code and payload, with the log bound when
+/// the request is a log request.
+pub(crate) fn encode_service(
+    request: &ServiceRequest,
+) -> Result<(u16, Vec<u8>, Option<u32>), ProtocolError> {
+    match request {
+        ServiceRequest::Start(spec) => Ok((
+            protocol::SERVICE_OP_START,
+            protocol::encode_service_start(
+                &spec.name,
+                &spec.command,
+                spec.cwd.as_deref(),
+                &spec.env,
+            )?,
+            None,
+        )),
+        ServiceRequest::Stop { name, grace } => {
+            let grace_ms = u32::try_from(grace.as_millis()).unwrap_or(u32::MAX);
+            Ok((
+                protocol::SERVICE_OP_STOP,
+                protocol::encode_service_stop(name, grace_ms)?,
+                None,
+            ))
+        }
+        ServiceRequest::List => Ok((
+            protocol::SERVICE_OP_LIST,
+            protocol::encode_service_list().to_vec(),
+            None,
+        )),
+        ServiceRequest::Log { name, max_bytes } => Ok((
+            protocol::SERVICE_OP_LOG,
+            protocol::encode_service_log(name, *max_bytes)?,
+            Some(*max_bytes),
+        )),
+    }
 }
 
 impl From<HostConnection> for ControlSession {
@@ -179,6 +644,8 @@ impl From<HostConnection> for ControlSession {
         Self {
             connection,
             unacknowledged: 0,
+            resource_requests: Vec::new(),
+            service_requests: Vec::new(),
         }
     }
 }
@@ -347,39 +814,197 @@ impl ControlSession {
         self.send(request_id, Frame::StdinEnd, Some(deadline))
     }
 
-    /// Reads the next event of the workload started with `request_id`.
+    /// Reads the next event of the workload started with `request_id`, or the reply of a
+    /// resources or service request that [`request_resources`](Self::request_resources) or
+    /// [`request_service`](Self::request_service) sent while it runs.
     pub(crate) fn next_exec_event(
         &mut self,
         request_id: u64,
         deadline: Option<Instant>,
     ) -> Result<ExecEvent, SessionError> {
-        let reply = self.reply(request_id, deadline)?;
-        Ok(match Frame::decode(&reply)?.1 {
-            Frame::Stdout(data) => ExecEvent::Stdout(data.to_vec()),
-            Frame::Stderr(data) => ExecEvent::Stderr(data.to_vec()),
-            Frame::StdinAck(count) => {
-                self.unacknowledged = self.unacknowledged.checked_sub(count).ok_or_else(|| {
-                    SessionError::Protocol(
-                        "the guest agent acknowledged standard input that it did not receive"
-                            .to_owned(),
-                    )
-                })?;
-                ExecEvent::Acknowledged(count)
-            }
-            Frame::Exit { status, outcome } => ExecEvent::Exit {
-                category: outcome,
-                status,
-            },
-            Frame::Error { status, category } => ExecEvent::Rejected {
-                status,
-                category: error_category(category),
-            },
-            _ => {
+        loop {
+            let reply = self.receive(deadline)?;
+            let (id, frame) = Frame::decode(&reply)?;
+            if id != request_id {
+                if self.take_resource_request(id) {
+                    return resource_result(frame).map(ExecEvent::Resources);
+                }
+                if let Some(index) = self
+                    .service_requests
+                    .iter()
+                    .position(|pending| pending.request_id == id)
+                {
+                    let outcome = self.service_requests[index].collector.frame(frame)?;
+                    if let Some(outcome) = outcome {
+                        self.service_requests.remove(index);
+                        return Ok(ExecEvent::Service(outcome));
+                    }
+                    continue;
+                }
                 return Err(SessionError::Protocol(
-                    "the guest agent returned an invalid exec response".to_owned(),
+                    "the guest agent returned a mismatched request ID".to_owned(),
                 ));
             }
-        })
+            return Ok(match frame {
+                Frame::Stdout(data) => ExecEvent::Stdout(data.to_vec()),
+                Frame::Stderr(data) => ExecEvent::Stderr(data.to_vec()),
+                Frame::StdinAck(count) => {
+                    self.unacknowledged =
+                        self.unacknowledged.checked_sub(count).ok_or_else(|| {
+                            SessionError::Protocol(
+                                "the guest agent acknowledged standard input that it did not \
+                                 receive"
+                                    .to_owned(),
+                            )
+                        })?;
+                    ExecEvent::Acknowledged(count)
+                }
+                Frame::Exit { status, outcome } => ExecEvent::Exit {
+                    category: outcome,
+                    status,
+                },
+                Frame::Error { status, category } => ExecEvent::Rejected {
+                    status,
+                    category: error_category(category),
+                },
+                _ => {
+                    return Err(SessionError::Protocol(
+                        "the guest agent returned an invalid exec response".to_owned(),
+                    ));
+                }
+            });
+        }
+    }
+
+    /// Sends a service request with a fresh request ID and waits until `deadline` for the guest
+    /// agent's complete reply, applying it while no execution runs.
+    pub(crate) fn service(
+        &mut self,
+        op: u16,
+        payload: &[u8],
+        max_bytes: Option<u32>,
+        deadline: Instant,
+    ) -> Result<ServiceReply, SessionError> {
+        let request_id = request_id()?;
+        self.send(request_id, Frame::Service(payload), Some(deadline))?;
+        let mut collector = ServiceCollector::new(op, max_bytes);
+        loop {
+            let record = self.reply(request_id, Some(deadline))?;
+            let frame = Frame::decode(&record)?.1;
+            match collector.frame(frame)? {
+                Some(Ok(reply)) => return Ok(reply),
+                Some(Err(rejected)) => {
+                    return Err(SessionError::Protocol(format!(
+                        "the guest agent did not apply the service request: {} (status {})",
+                        rejected.category, rejected.status
+                    )));
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Sends a service request with a fresh request ID without waiting for its reply, which
+    /// [`next_exec_event`](Self::next_exec_event) reports while an execution runs.
+    pub(crate) fn request_service(
+        &mut self,
+        op: u16,
+        payload: &[u8],
+        max_bytes: Option<u32>,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        let request_id = request_id()?;
+        self.send(request_id, Frame::Service(payload), Some(deadline))?;
+        self.service_requests.push(PendingService {
+            request_id,
+            collector: ServiceCollector::new(op, max_bytes),
+        });
+        Ok(())
+    }
+
+    /// Returns whether a service request awaits a reply.
+    pub(crate) fn has_pending_services(&self) -> bool {
+        !self.service_requests.is_empty()
+    }
+
+    /// Sends a resources request with a fresh request ID and waits until `deadline` for the
+    /// guest agent's reply, which it applies while no execution runs.
+    pub(crate) fn set_resources(
+        &mut self,
+        request: &ResourceRequest,
+        deadline: Instant,
+    ) -> Result<ResourceState, SessionError> {
+        let request_id = request_id()?;
+        let payload = resources_payload(request);
+        self.send(request_id, Frame::Resources(&payload), Some(deadline))?;
+        let reply = self.reply(request_id, Some(deadline))?;
+        match resource_result(Frame::decode(&reply)?.1)? {
+            Ok(state) => Ok(state),
+            Err(rejected) => Err(SessionError::Protocol(format!(
+                "the guest agent did not apply the resources request: {} (status {})",
+                rejected.category, rejected.status
+            ))),
+        }
+    }
+
+    /// Sends a resources request with a fresh request ID without waiting for its reply, which
+    /// [`next_exec_event`](Self::next_exec_event) reports while an execution runs.
+    pub(crate) fn request_resources(
+        &mut self,
+        request: &ResourceRequest,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        let request_id = request_id()?;
+        let payload = resources_payload(request);
+        self.send(request_id, Frame::Resources(&payload), Some(deadline))?;
+        self.resource_requests.push(request_id);
+        Ok(())
+    }
+
+    /// Returns whether a resources request awaits a reply.
+    pub(crate) fn has_pending_resources(&self) -> bool {
+        !self.resource_requests.is_empty()
+    }
+
+    /// Discards the replies of the resources and service requests that have not arrived yet,
+    /// whose execution ended first, so that they do not answer the next request.
+    pub(crate) fn discard_pending(&mut self, deadline: Instant) -> Result<(), SessionError> {
+        while !self.resource_requests.is_empty() || !self.service_requests.is_empty() {
+            let record = self.receive(Some(deadline))?;
+            let (id, frame) = Frame::decode(&record)?;
+            if self.take_resource_request(id) {
+                let _ = resource_result(frame)?;
+                continue;
+            }
+            if let Some(index) = self
+                .service_requests
+                .iter()
+                .position(|pending| pending.request_id == id)
+            {
+                let outcome = self.service_requests[index].collector.frame(frame)?;
+                if outcome.is_some() {
+                    self.service_requests.remove(index);
+                }
+                continue;
+            }
+            return Err(SessionError::Protocol(
+                "the guest agent returned a mismatched request ID".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes and returns whether `id` names a resources request that awaits a reply.
+    fn take_resource_request(&mut self, id: u64) -> bool {
+        let Some(index) = self
+            .resource_requests
+            .iter()
+            .position(|&pending| pending == id)
+        else {
+            return false;
+        };
+        self.resource_requests.remove(index);
+        true
     }
 
     /// Asks the guest agent to terminate the workload started with `request_id`.
@@ -396,22 +1021,40 @@ impl ControlSession {
     }
 
     /// Asks the guest agent to shut the VM down, which first ends an execution that runs: the
-    /// frames of that execution, which come before the acknowledgement, are skipped.
+    /// frames of that execution, and the replies of resources and service requests it sent,
+    /// which come before the acknowledgement, are skipped.
     pub(crate) fn stop(&mut self, deadline: Instant) -> Result<(), SessionError> {
         let request_id = request_id()?;
         self.send(request_id, Frame::Stop, Some(deadline))?;
         loop {
             let record = self.receive(Some(deadline))?;
-            match Frame::decode(&record)? {
-                (id, Frame::Stopped) if id == request_id => return Ok(()),
-                (
-                    id,
-                    Frame::Stdout(_)
-                    | Frame::Stderr(_)
-                    | Frame::StdinAck(_)
-                    | Frame::Exit { .. }
-                    | Frame::Error { .. },
-                ) if id != request_id => {}
+            let (id, frame) = Frame::decode(&record)?;
+            if id == request_id && frame == Frame::Stopped {
+                return Ok(());
+            }
+            if id != request_id && self.take_resource_request(id) {
+                let _ = resource_result(frame)?;
+                continue;
+            }
+            if id != request_id
+                && let Some(index) = self
+                    .service_requests
+                    .iter()
+                    .position(|pending| pending.request_id == id)
+            {
+                let outcome = self.service_requests[index].collector.frame(frame)?;
+                if outcome.is_some() {
+                    self.service_requests.remove(index);
+                }
+                continue;
+            }
+            match frame {
+                Frame::Stdout(_)
+                | Frame::Stderr(_)
+                | Frame::StdinAck(_)
+                | Frame::Exit { .. }
+                | Frame::Error { .. }
+                    if id != request_id => {}
                 _ => {
                     return Err(SessionError::Protocol(
                         "the guest agent did not acknowledge stop".to_owned(),
@@ -561,6 +1204,66 @@ fn connection_failure(error: HostConnectionError, stage: Stage) -> SessionError 
         (_, Stage::Data) => "control endpoint returned an invalid data record",
     };
     SessionError::Protocol(message.to_owned())
+}
+
+/// Returns the result that a resources reply frame carries: the guest's state, or its refusal.
+fn resource_result(
+    frame: Frame<'_>,
+) -> Result<Result<ResourceState, ResourceRejected>, SessionError> {
+    match frame {
+        Frame::Ready {
+            version: v2::VERSION,
+            activation,
+        } => {
+            let reply = protocol::decode_resources_reply(activation).map_err(|error| {
+                SessionError::Protocol(format!(
+                    "the guest agent's resources reply is invalid: {error}"
+                ))
+            })?;
+            Ok(Ok(ResourceState {
+                online_cpus: reply.online_cpus,
+                possible_cpus: reply.possible_cpus,
+                mem_total_kib: reply.mem_total_kib,
+                mem_available_kib: reply.mem_available_kib,
+                memory_block_size: reply.memory_block_size,
+                hotplugged_blocks_online: reply.hotplugged_blocks_online,
+            }))
+        }
+        Frame::Ready { version, .. } => Err(SessionError::Protocol(format!(
+            "the guest agent speaks NVXC version {version}, not version {}",
+            v2::VERSION
+        ))),
+        Frame::Error { status, category } => Ok(Err(ResourceRejected {
+            status,
+            category: error_category(category),
+        })),
+        // A guest agent that predates resources requests refuses one that arrives while an
+        // execution runs as it refuses any other request then.
+        Frame::Busy => Ok(Err(ResourceRejected {
+            status: 16, // EBUSY
+            category: "busy".to_owned(),
+        })),
+        _ => Err(SessionError::Protocol(
+            "the guest agent returned an invalid resources response".to_owned(),
+        )),
+    }
+}
+
+/// Returns the `APP_RESOURCES` request payload for `request`: version 1 when it changes no memory,
+/// and version 2 with its memory range and action otherwise.
+fn resources_payload(request: &ResourceRequest) -> Vec<u8> {
+    let online_cpus = request.online_cpus.unwrap_or(0);
+    match request.memory {
+        None => protocol::encode_resources_request(online_cpus).to_vec(),
+        Some(memory) => {
+            let action = match memory.action {
+                MemoryAction::Add => protocol::ResourcesMemoryAction::Add,
+                MemoryAction::Remove => protocol::ResourcesMemoryAction::Remove,
+            };
+            protocol::encode_resources_request_v2(online_cpus, memory.base, memory.size, action)
+                .to_vec()
+        }
+    }
 }
 
 /// Returns the error category that the payload of an `APP_ERROR` response names, truncated to 64

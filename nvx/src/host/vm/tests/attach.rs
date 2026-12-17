@@ -37,6 +37,8 @@ fn saved(vm: &VmDir, process: ProcessRef) -> SavedVm {
         capability: CREDENTIAL,
         process,
         runtime: cold_runtime().identity,
+        management: None,
+        vsock: None,
     }
 }
 

@@ -96,6 +96,8 @@ pub fn cold_boot(
             capability: *launched.capability.as_bytes(),
             process: launched.process.reference().clone(),
             runtime: runtime.identity.clone(),
+            management: launched.outputs.management.clone(),
+            vsock: launched.outputs.vsock.clone(),
         },
         outputs: launched.outputs.clone(),
     };

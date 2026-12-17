@@ -462,8 +462,10 @@ impl OverlayMode {
 /// 7. checks that the overlay's options fit in [`MOUNT_OPTIONS_LIMIT`] bytes;
 /// 8. mounts the layers: an EROFS image read-only, or a GPT disk's ext4 layers read-only with
 ///    `nosuid` and `nodev`;
-/// 9. mounts the upper with `nosuid` and `nodev`: the scratch's ext4 file system, or a tmpfs
-///    whose root directory has mode 0755, with the size of its cap, if any;
+/// 9. mounts the upper with `nosuid` and `nodev`: the scratch's ext4 file system, which it then
+///    grows online to its device's size when the device holds at least one more block group,
+///    reporting a failure as a diagnostic without failing the boot, or a tmpfs whose root
+///    directory has mode 0755, with the size of its cap, if any;
 /// 10. creates the upper's `upper` and `work` directories unless they exist, with mode 0755
 ///     whatever the process's umask, since the overlay's root directory takes the upper's mode;
 /// 11. mounts the overlay at `rootfs`, `nosuid` and `nodev`, with the layers as its lower
@@ -1095,6 +1097,7 @@ impl Root {
                     flags,
                     None,
                 )?;
+                self.grow_scratch(paths, &device, &upper_point);
                 Mount::Scratch
             }
             None => {
@@ -1261,6 +1264,40 @@ impl Root {
                 path: path.to_owned(),
                 error,
             }),
+        }
+    }
+
+    /// Grows the mounted ext4 scratch on `device`, whose mount point is `target`, to the size of
+    /// its device when the device holds at least one more block group than the file system. A
+    /// failure to read the geometry or resize the file system is reported as a diagnostic and
+    /// does not fail the boot.
+    fn grow_scratch(&mut self, paths: &Paths, device: &Path, target: &Path) {
+        match block::ext4_growth(paths, device) {
+            Ok(None) => {}
+            Ok(Some(blocks)) => {
+                let resized = sys::path_c_string(target)
+                    .map_err(io::Error::from)
+                    .and_then(|target| {
+                        self.kernel
+                            .resize_ext4(&target, blocks)
+                            .map_err(io::Error::from)
+                    });
+                if let Err(error) = resized {
+                    let message = format!(
+                        "NVX-INIT-ROOT: cannot grow the scratch file system on {} to {blocks} \
+                         blocks: {error}\n",
+                        device.display()
+                    );
+                    self.kernel.diagnostic(message.as_bytes());
+                }
+            }
+            Err(error) => {
+                let message = format!(
+                    "NVX-INIT-ROOT: cannot grow the scratch file system on {}: {error}\n",
+                    device.display()
+                );
+                self.kernel.diagnostic(message.as_bytes());
+            }
         }
     }
 

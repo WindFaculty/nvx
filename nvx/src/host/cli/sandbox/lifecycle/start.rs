@@ -525,6 +525,8 @@ fn saved_vm(dir: VmDir, launched: &Launched, runtime: &Runtime) -> SavedVm {
         capability: *launched.capability.as_bytes(),
         process: launched.process.reference().clone(),
         runtime: runtime.identity.clone(),
+        management: launched.outputs.management.clone(),
+        vsock: launched.outputs.vsock.clone(),
     }
 }
 
@@ -599,6 +601,8 @@ fn restore_guest(
                         stderr.write_all(&data).map_err(Exit::from_os_error)?;
                     }
                     Ok(ExecEvent::Acknowledged(_)) => {}
+                    Ok(ExecEvent::Resources(_)) => {}
+                    Ok(ExecEvent::Service(_)) => {}
                     Ok(ExecEvent::Exit {
                         category: Outcome::Exit,
                         status: 0,

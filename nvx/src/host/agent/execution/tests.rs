@@ -10,11 +10,12 @@ use crate::host::agent::{Abandoned, Workload};
 use crate::host::platform::Transport;
 use crate::host::session::ControlSession;
 use crate::host::session::tests::{
-    CANCEL, EXEC, MAPS, PING, Requests, STDIN, STDIN_END, STOP, deadline, encode, outer, ready,
-    ready_frame, responding,
+    CANCEL, EXEC, MAPS, PING, RESOURCES, Requests, SERVICE, STDIN, STDIN_END, STOP, deadline,
+    encode, host_records, outer, ready, ready_frame, resources_activation, responding,
+    service_ready_frame, service_running,
 };
 use crate::protocol::v2::Frame;
-use crate::protocol::{CAPABILITY_LEN, HostMap, OUTER_DATA, OUTER_READY};
+use crate::protocol::{self, CAPABILITY_LEN, HostMap, OUTER_DATA, OUTER_READY};
 use crate::{Error, ErrorKind};
 
 /// Returns the kinds of the requests that the guest agent received.
@@ -32,6 +33,221 @@ fn cancelled(request_id: u64) -> Vec<u8> {
             outcome: v2::Outcome::Cancelled,
         },
     )
+}
+
+#[test]
+fn a_resources_reply_during_an_execution_is_its_own_event() {
+    let (session, wire) = ready();
+    let mut agent = Agent::from_session(session);
+    let mut execution = agent
+        .exec(&Workload::new(["/bin/cat"]), deadline())
+        .unwrap();
+    let exec_id = execution.request_id;
+    execution
+        .request_resources(&ResourceRequest::new(Some(3)), deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    assert_eq!(records.len(), 3);
+    let frame = &records[2].2;
+    assert_eq!(frame[5], RESOURCES);
+    let (resources_id, _) = Frame::decode(frame).unwrap();
+    assert_ne!(resources_id, exec_id);
+    assert_eq!(&frame[24..], &[1, 0, 0, 0, 3, 0, 0, 0]);
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        1,
+        &ready_frame(resources_id, &resources_activation(3, 8, 131_072, 65_536)),
+    )]);
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Resources(Ok(ResourceState {
+            online_cpus: 3,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        }))
+    );
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        2,
+        &encode(
+            exec_id,
+            Frame::Exit {
+                status: 0,
+                outcome: v2::Outcome::Exit,
+            },
+        ),
+    )]);
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Exit {
+            outcome: Outcome::Exit,
+            status: 0,
+        }
+    );
+    assert_eq!(
+        execution
+            .request_resources(&ResourceRequest::new(None), deadline())
+            .unwrap_err()
+            .kind(),
+        AgentErrorKind::Finished
+    );
+}
+
+#[test]
+fn a_service_request_during_an_execution_is_its_own_event() {
+    let (session, wire) = ready();
+    let mut agent = Agent::from_session(session);
+    let mut execution = agent
+        .exec(&Workload::new(["/bin/cat"]), deadline())
+        .unwrap();
+    let exec_id = execution.request_id;
+    execution
+        .request_service(ServiceRequest::list(), deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    assert_eq!(records.len(), 3);
+    let frame = &records[2].2;
+    assert_eq!(frame[5], SERVICE);
+    let (service_id, _) = Frame::decode(frame).unwrap();
+    assert_ne!(service_id, exec_id);
+    assert_eq!(&frame[24..], protocol::encode_service_list());
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        1,
+        &service_ready_frame(
+            service_id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(vec![service_running("svc", 9, 1)]),
+        ),
+    )]);
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Service(Ok(ServiceReply::States(vec![super::super::ServiceState {
+            name: "svc".to_owned(),
+            running: true,
+            pid: Some(9),
+            exit_code: None,
+            signal: None,
+        }])))
+    );
+
+    execution
+        .request_service(
+            ServiceRequest::start(super::super::ServiceSpec::new("svc", "sleep 1")),
+            deadline(),
+        )
+        .unwrap();
+    let records = host_records(&wire.output());
+    let (busy_id, _) = Frame::decode(&records.last().unwrap().2).unwrap();
+    wire.supply(&[outer(OUTER_DATA, 1, 2, &encode(busy_id, Frame::Busy))]);
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Service(Err(ServiceRejected::new(16, "busy")))
+    );
+
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        3,
+        &encode(
+            exec_id,
+            Frame::Exit {
+                status: 0,
+                outcome: v2::Outcome::Exit,
+            },
+        ),
+    )]);
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Exit {
+            outcome: Outcome::Exit,
+            status: 0,
+        }
+    );
+    assert_eq!(
+        execution
+            .request_service(ServiceRequest::list(), deadline())
+            .unwrap_err()
+            .kind(),
+        AgentErrorKind::Finished
+    );
+}
+
+#[test]
+fn a_service_reply_that_arrives_after_the_exit_is_discarded_before_the_next_call() {
+    let (session, requests) = responding(Box::new(|kind, id| match kind {
+        EXEC => vec![encode(
+            id,
+            Frame::Exit {
+                status: 0,
+                outcome: v2::Outcome::Exit,
+            },
+        )],
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(Vec::new()),
+        )],
+        _ => vec![ready_frame(id, &[])],
+    }));
+    let mut agent = Agent::from_session(session);
+    let mut execution = agent
+        .exec(&Workload::new(["/bin/true"]), deadline())
+        .unwrap();
+    execution
+        .request_service(ServiceRequest::list(), deadline())
+        .unwrap();
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Exit {
+            outcome: Outcome::Exit,
+            status: 0,
+        }
+    );
+    drop(execution);
+    agent.ping(deadline()).unwrap();
+    assert_eq!(kinds(&requests), [EXEC, SERVICE, PING]);
+}
+
+#[test]
+fn a_resources_reply_that_arrives_after_the_exit_is_discarded_before_the_next_call() {
+    let (session, requests) = responding(Box::new(|kind, id| match kind {
+        EXEC => vec![encode(
+            id,
+            Frame::Exit {
+                status: 0,
+                outcome: v2::Outcome::Exit,
+            },
+        )],
+        RESOURCES => vec![ready_frame(
+            id,
+            &resources_activation(4, 8, 131_072, 65_536),
+        )],
+        _ => vec![ready_frame(id, &[])],
+    }));
+    let mut agent = Agent::from_session(session);
+    let mut execution = agent
+        .exec(&Workload::new(["/bin/true"]), deadline())
+        .unwrap();
+    execution
+        .request_resources(&ResourceRequest::new(Some(4)), deadline())
+        .unwrap();
+    assert_eq!(
+        execution.next_event(Some(deadline())).unwrap(),
+        ExecEvent::Exit {
+            outcome: Outcome::Exit,
+            status: 0,
+        }
+    );
+    drop(execution);
+    agent.ping(deadline()).unwrap();
+    assert_eq!(kinds(&requests), [EXEC, RESOURCES, PING]);
 }
 
 #[test]

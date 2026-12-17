@@ -26,17 +26,40 @@ use crate::error::Error;
 /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a UID or GID that
 /// nvx-init refuses at boot: zero, the superuser's, and `u32::MAX`, the kernel's invalid ID.
 pub fn boot_command_line(uid: u32, gid: u32, create_account: bool) -> Result<String> {
-    for (name, id) in [("UID", uid), ("GID", gid)] {
-        if id == 0 || id == u32::MAX {
-            return Err(Error::unsupported(format!(
-                "nvx_identity {name} must be between 1 and {}",
-                u32::MAX - 1
-            )));
+    boot_command_line_privileged(uid, gid, create_account, false)
+}
+
+/// [`boot_command_line`], with an explicit opt-in to run the workload as root (0:0):
+/// appends `nvx_workload_root=1`, which nvx-init honours only beside the identity `0:0`.
+/// Without the flag the behaviour is exactly [`boot_command_line`]'s.
+pub fn boot_command_line_privileged(
+    uid: u32,
+    gid: u32,
+    create_account: bool,
+    root_workload: bool,
+) -> Result<String> {
+    if root_workload {
+        if uid != 0 || gid != 0 {
+            return Err(Error::unsupported(
+                "a root workload must use the identity 0:0",
+            ));
+        }
+    } else {
+        for (name, id) in [("UID", uid), ("GID", gid)] {
+            if id == 0 || id == u32::MAX {
+                return Err(Error::unsupported(format!(
+                    "nvx_identity {name} must be between 1 and {}",
+                    u32::MAX - 1
+                )));
+            }
         }
     }
     let mut line = format!("nvx_sandbox=1 nvx_mode=managed nvx_identity={uid}:{gid}");
     if create_account {
         line.push_str(" nvx_workload_account=create");
+    }
+    if root_workload {
+        line.push_str(" nvx_workload_root=1");
     }
     Ok(line)
 }

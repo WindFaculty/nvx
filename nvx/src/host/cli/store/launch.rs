@@ -167,6 +167,8 @@ impl Launch<'_> {
             || self.journal.endpoint != saved.endpoint
             || self.journal.capability != saved.capability
             || self.journal.runtime != saved.runtime
+            || self.journal.management != saved.management
+            || self.journal.vsock != saved.vsock
         {
             return Err(Error::other(
                 "the saved VM does not match the launch and its journaled process",

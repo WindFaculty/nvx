@@ -12,8 +12,15 @@
 //! spoke, and refuses a frame of any other version. An execution runs alone, and a second `EXEC`
 //! gets `BUSY`; its workload reads a pipe of the standard input that the host streams, which the
 //! agent acknowledges as it writes it, up to its explicit end; its output has no cap; and `STOP`
-//! ends it. While it runs, the agent's records wait in a send queue rather than for the console,
-//! and the agent reads none of the workload's output while the queue is full.
+//! ends it. `RESOURCES` reads and changes the guest's online CPUs and memory, which the agent
+//! serves while it is idle and while an execution runs, without ending the execution. `SERVICE`
+//! manages up to eight background services, launched through the workload path in a dedicated
+//! `service-<name>` cgroup with a 1 MiB ring log, which the agent starts, stops with `SIGTERM`
+//! then `SIGKILL` after a grace, lists, and reads logs from while idle and while an execution
+//! runs. While an execution runs, the agent's records wait in a send queue rather than for the
+//! console, and the agent reads none of the workload's output while the queue is full. A capture
+//! request is refused with `service-running` while any service runs, and the agent kills every
+//! service when it shuts down.
 //!
 //! The agent exits with 0, or with 125 when it fails.
 //!
@@ -68,8 +75,12 @@ mod exec;
 mod launch;
 /// Ordered host-filesystem mapping application.
 mod mappings;
+/// Guest resources: online CPUs and memory.
+mod resources;
 /// Replaceable privileged-system seam.
 mod seam;
+/// Background services outside the execution slot.
+mod service;
 /// The control session: the shared NVXS session's guest role, and the NVXC frames that it carries.
 mod session;
 /// Control-terminal setup and drain behavior.
@@ -86,6 +97,8 @@ pub(crate) struct AgentConfig {
     uid: CString,
     /// Decimal workload group ID.
     gid: CString,
+    /// Opt-in root workload mode (`nvx_workload_root=1` at boot, identity 0:0).
+    root_workload: bool,
     /// Workload user name.
     user: CString,
     /// Workload home directory.
@@ -110,6 +123,7 @@ fn run(system: &mut impl System, arguments: &[CString]) -> Result<(), CommandErr
     let config = AgentConfig {
         uid: arguments[4].clone(),
         gid: arguments[5].clone(),
+        root_workload: false,
         user: arguments[6].clone(),
         home: arguments[7].clone(),
         restored_proxy: None,

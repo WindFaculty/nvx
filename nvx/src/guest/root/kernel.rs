@@ -60,6 +60,13 @@ pub(super) trait Kernel: MappingKernel + Send + Sync {
     /// to its storage, as `syncfs(2)` does.
     fn sync_file_system(&mut self, target: &CStr) -> Result<(), Errno>;
 
+    /// Resizes the mounted ext4 file system at the mount point `target` online to `blocks`
+    /// blocks, as `EXT4_IOC_RESIZE_FS` does.
+    fn resize_ext4(&mut self, target: &CStr, blocks: u64) -> Result<(), Errno>;
+
+    /// Writes the diagnostic `message` to the console, as the init reports diagnostics.
+    fn diagnostic(&mut self, message: &[u8]);
+
     /// Asks the kernel to reread the partition table of the disk whose whole-disk block device is
     /// `device`, as [`sys::reread_partition_table`] does.
     fn reread_partitions(&mut self, device: &CStr) -> Result<(), Errno>;
@@ -138,6 +145,20 @@ impl Kernel for SystemKernel {
         )?;
         descriptor.sync_file_system()?;
         descriptor.close()
+    }
+
+    fn resize_ext4(&mut self, target: &CStr, blocks: u64) -> Result<(), Errno> {
+        let descriptor = sys::open(
+            target,
+            OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY | OpenFlags::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        sys::resize_ext4(&descriptor, blocks)?;
+        descriptor.close()
+    }
+
+    fn diagnostic(&mut self, message: &[u8]) {
+        crate::guest::init::write_console(crate::guest::sys::kernel::CONSOLE_DEVICE, message);
     }
 
     fn reread_partitions(&mut self, device: &CStr) -> Result<(), Errno> {

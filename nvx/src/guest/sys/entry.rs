@@ -166,8 +166,17 @@ struct CapabilityData {
     inheritable: u32,
 }
 
-/// Takes a plain workload's IDs with empty groups and capabilities.
-pub(super) fn take_workload_identity(uid: u32, gid: u32) -> Result<(), (LaunchStage, Errno)> {
+/// Takes a plain workload's IDs with empty groups and capabilities. A root workload
+/// (opt-in `nvx_workload_root=1`, identity 0:0) keeps its capabilities instead: only the
+/// identity is set, with empty supplementary groups.
+pub(super) fn take_workload_identity(
+    uid: u32,
+    gid: u32,
+    root_workload: bool,
+) -> Result<(), (LaunchStage, Errno)> {
+    if root_workload {
+        return set_identity(uid, gid, &[]).map_err(|error| (LaunchStage::Identity, error));
+    }
     drop_bounding(0).map_err(|error| (LaunchStage::Bounding, error))?;
     set_identity(uid, gid, &[]).map_err(|error| (LaunchStage::Identity, error))?;
     set_capabilities(0).map_err(|error| (LaunchStage::Capabilities, error))?;

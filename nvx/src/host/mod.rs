@@ -39,6 +39,9 @@
 //!   through which a pidfd or a process handle holds them, so that waits sleep until a process
 //!   exits and termination reaches only it, whether or not the caller started it.
 //! - [`report`] reads OpenVMM's outcome report.
+//! - [`vmm`] is a minimal client of OpenVMM's management `ttrpc` endpoint: the memory layout of a
+//!   VM, plugging its memory expansion region, and the host socket path of a guest vsock port,
+//!   and blocking AF_UNIX listeners and streams for the host side of guest vsock connections.
 //! - [`network`] lowers a network posture and its egress rules into OpenVMM's options, and
 //!   [`filesystem`] checks and lowers the export of host paths through OpenVMM's aggregate
 //!   virtio-fs device.
@@ -98,3 +101,4 @@ pub(crate) mod tests;
 mod transport;
 pub mod vm;
 mod vm_directory;
+pub mod vmm;

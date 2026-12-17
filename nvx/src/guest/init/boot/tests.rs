@@ -478,6 +478,29 @@ fn tokens(extra: &str) -> Tokens {
 }
 
 #[test]
+fn a_root_workload_identity_needs_the_root_token_beside_exactly_zero_zero() {
+    let root = Tokens::parse(
+        format!("{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=0:0 nvx_workload_root=1")
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(root.identity, (0, 0));
+    // Default refused, and the token beside any other zero pair refused too.
+    for command in [
+        format!("{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=0:0"),
+        format!("{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=0:1000 nvx_workload_root=1"),
+        format!("{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=1000:0 nvx_workload_root=1"),
+        format!("{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=0:0 nvx_workload_root=0"),
+        format!(
+            "{ROOT} {VIEW} nvx_control_tty=hvc2 nvx_identity=0:0 nvx_workload_root=1 nvx_workload_root=1"
+        ),
+    ] {
+        assert!(Tokens::parse(command.as_bytes()).is_err(), "{command}");
+    }
+    let _ = tokens("");
+}
+
+#[test]
 fn cold_boot_reads_the_actual_root_view_export_maps_and_cli_contracts() {
     let tokens = tokens(&format!(
         "nvx_ram_upper_percent=73 nvx_overlay_mode=untrusted-lowers \

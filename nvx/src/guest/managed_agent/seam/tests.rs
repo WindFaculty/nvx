@@ -19,6 +19,55 @@ pub(crate) struct TestSystem {
         Option<fn(init::ExecRequest) -> Result<init::Exec, init::StartFailure>>,
     pub(crate) tty_configured: usize,
     pub(crate) tty_drained: usize,
+    /// Writes that fail once, each with its path, the exact bytes written, and its error.
+    pub(crate) write_failures: Vec<(std::path::PathBuf, Vec<u8>, Errno)>,
+    /// Operations of the fake service cgroups, in order: `(service, operation)`.
+    pub(crate) service_cgroup_events: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The error that the next service cgroup preparation returns.
+    pub(crate) service_cgroup_failure: Option<Errno>,
+}
+
+/// A fake service cgroup that records its kernel operations and always retires as empty.
+pub(crate) struct TestServiceCgroup {
+    /// The service name, without the `service-` prefix.
+    name: String,
+    /// The shared operation log of the test's system.
+    events: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl ExecutionCgroup for TestServiceCgroup {
+    fn directory(&self) -> Result<FileDescriptor, Errno> {
+        let directory = std::fs::File::open(".").map_err(|error| sys::errno_of(&error))?;
+        Ok(FileDescriptor::from_owned(directory.into()))
+    }
+
+    fn oom_killed(&self) -> Result<bool, Errno> {
+        Ok(false)
+    }
+
+    fn kill(&self) -> Result<(), Errno> {
+        self.events
+            .lock()
+            .unwrap()
+            .push((self.name.clone(), "kill".to_owned()));
+        Ok(())
+    }
+
+    fn signal(&self, signal: i32) -> Result<(), Errno> {
+        self.events
+            .lock()
+            .unwrap()
+            .push((self.name.clone(), format!("signal:{signal}")));
+        Ok(())
+    }
+
+    fn remove_if_empty(&mut self) -> Result<bool, Errno> {
+        self.events
+            .lock()
+            .unwrap()
+            .push((self.name.clone(), "remove".to_owned()));
+        Ok(true)
+    }
 }
 
 impl TestSystem {
@@ -34,7 +83,55 @@ impl TestSystem {
             direct_starter: None,
             tty_configured: 0,
             tty_drained: 0,
+            write_failures: Vec::new(),
+            service_cgroup_events: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            service_cgroup_failure: None,
         }
+    }
+
+    /// Makes the next write of exactly `bytes` to `path` fail with `error`.
+    pub(crate) fn fail_write(&mut self, path: std::path::PathBuf, bytes: &[u8], error: Errno) {
+        self.write_failures.push((path, bytes.to_vec(), error));
+    }
+
+    /// Simulates the kernel's memory probe: a write of a physical address to a `probe` file
+    /// creates the block's `memoryN` directory with its state file `offline`, unless the fixture
+    /// has it.
+    fn memory_probed(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), Errno> {
+        let Some(memory) = path.parent() else {
+            return Ok(());
+        };
+        let Some(block_size) = std::fs::read(memory.join("block_size_bytes"))
+            .ok()
+            .and_then(|text| {
+                let text = text.strip_suffix(b"\n").unwrap_or(&text);
+                crate::guest::parse::parse_hexadecimal(text)
+            })
+            .filter(|&size| size != 0)
+        else {
+            return Ok(());
+        };
+        let text = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        let Ok(text) = std::str::from_utf8(text) else {
+            return Ok(());
+        };
+        let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) else {
+            return Ok(());
+        };
+        let Ok(address) = u64::from_str_radix(hex, 16) else {
+            return Ok(());
+        };
+        let Some(block) = address.checked_div(block_size) else {
+            return Ok(());
+        };
+        let directory = memory.join(format!("memory{block}"));
+        if !directory.join("state").exists() {
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| crate::guest::sys::errno_of(&error))?;
+            std::fs::write(directory.join("state"), b"offline\n")
+                .map_err(|error| crate::guest::sys::errno_of(&error))?;
+        }
+        Ok(())
     }
 
     /// Returns a direct agent's system, and a new temporary directory that the caller keeps.
@@ -70,6 +167,20 @@ impl System for TestSystem {
         } else {
             self.cgroup.take().map(Some).ok_or(Errno::ENOTSUP)
         }
+    }
+
+    fn prepare_service_cgroup(&mut self, name: &str) -> Result<Box<dyn ExecutionCgroup>, Errno> {
+        if let Some(error) = self.service_cgroup_failure.take() {
+            return Err(error);
+        }
+        self.service_cgroup_events
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), "prepare".to_owned()));
+        Ok(Box::new(TestServiceCgroup {
+            name: name.to_owned(),
+            events: std::sync::Arc::clone(&self.service_cgroup_events),
+        }))
     }
 
     fn paths(&self) -> &Paths {
@@ -113,6 +224,29 @@ impl System for TestSystem {
         } else {
             Ok(())
         }
+    }
+
+    fn write_file(&mut self, path: &std::path::Path, bytes: &[u8]) -> Result<(), Errno> {
+        if let Some(index) =
+            self.write_failures
+                .iter()
+                .position(|(failed_path, failed_bytes, _)| {
+                    failed_path == path && failed_bytes.as_slice() == bytes
+                })
+        {
+            let (_, _, error) = self.write_failures.remove(index);
+            return Err(error);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .map_err(|error| crate::guest::sys::errno_of(&error))?;
+        if path.file_name().is_some_and(|name| name == "probe") {
+            self.memory_probed(path, bytes)?;
+        }
+        Ok(())
     }
 
     fn exec(

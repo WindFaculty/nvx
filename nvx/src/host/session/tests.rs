@@ -24,8 +24,10 @@ pub(crate) const STOP: u8 = 0x03;
 pub(crate) const CANCEL: u8 = 0x04;
 pub(crate) const MAPS: u8 = 0x06;
 const CAPTURE: u8 = 0x07;
+pub(crate) const RESOURCES: u8 = 0x08;
 pub(crate) const STDIN: u8 = 0x09;
 pub(crate) const STDIN_END: u8 = 0x0a;
+pub(crate) const SERVICE: u8 = 0x0b;
 
 /// Returns the bytes of `frame` with `request_id`.
 pub(crate) fn encode(request_id: u64, frame: Frame<'_>) -> Vec<u8> {
@@ -40,6 +42,114 @@ pub(crate) fn ready_frame(request_id: u64, activation: &[u8]) -> Vec<u8> {
             version: v2::VERSION,
             activation,
         },
+    )
+}
+
+/// Returns the activation payload of a `READY` that reports a resources state, as the protocol
+/// defines it, independently of the codec.
+pub(crate) fn resources_activation(
+    online_cpus: u32,
+    possible_cpus: u32,
+    mem_total_kib: u64,
+    mem_available_kib: u64,
+) -> Vec<u8> {
+    [
+        &1u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &online_cpus.to_le_bytes(),
+        &possible_cpus.to_le_bytes(),
+        &mem_total_kib.to_le_bytes(),
+        &mem_available_kib.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// Returns a `READY` of the protocol version for `request_id` that reports a resources state.
+pub(crate) fn resources_frame(
+    request_id: u64,
+    online_cpus: u32,
+    possible_cpus: u32,
+    mem_total_kib: u64,
+    mem_available_kib: u64,
+) -> Vec<u8> {
+    ready_frame(
+        request_id,
+        &resources_activation(online_cpus, possible_cpus, mem_total_kib, mem_available_kib),
+    )
+}
+
+/// Returns a running service entry with `name`, `pid`, and `started_at_ms`.
+pub(crate) fn service_running(name: &str, pid: u32, started_at_ms: u64) -> protocol::ServiceEntry {
+    protocol::ServiceEntry {
+        name: name.to_owned(),
+        status: protocol::ServiceStatus::Running { pid, started_at_ms },
+    }
+}
+
+/// Returns an exited service entry with `name`, `exit_code`, and `signal`.
+pub(crate) fn service_exited(
+    name: &str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+) -> protocol::ServiceEntry {
+    protocol::ServiceEntry {
+        name: name.to_owned(),
+        status: protocol::ServiceStatus::Exited { exit_code, signal },
+    }
+}
+
+/// Returns a `READY` of version 2 for `request_id` that carries a service reply payload.
+pub(crate) fn service_ready_frame(
+    request_id: u64,
+    op: u16,
+    reply: &protocol::ServiceReplyPayload,
+) -> Vec<u8> {
+    let activation = protocol::encode_service_reply(op, reply).unwrap();
+    ready_frame(request_id, &activation)
+}
+
+/// Returns the activation payload of a `READY` of version 2 that reports a resources state.
+pub(crate) fn resources_v2_activation(
+    online_cpus: u32,
+    possible_cpus: u32,
+    mem_total_kib: u64,
+    mem_available_kib: u64,
+    memory_block_size: u64,
+    hotplugged_blocks_online: u32,
+) -> Vec<u8> {
+    [
+        &2u16.to_le_bytes()[..],
+        &0u16.to_le_bytes(),
+        &online_cpus.to_le_bytes(),
+        &possible_cpus.to_le_bytes(),
+        &mem_total_kib.to_le_bytes(),
+        &mem_available_kib.to_le_bytes(),
+        &memory_block_size.to_le_bytes(),
+        &hotplugged_blocks_online.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// Returns a `READY` of version 2 for `request_id` that reports a version 2 resources state.
+pub(crate) fn resources_v2_frame(
+    request_id: u64,
+    online_cpus: u32,
+    possible_cpus: u32,
+    mem_total_kib: u64,
+    mem_available_kib: u64,
+    memory_block_size: u64,
+    hotplugged_blocks_online: u32,
+) -> Vec<u8> {
+    ready_frame(
+        request_id,
+        &resources_v2_activation(
+            online_cpus,
+            possible_cpus,
+            mem_total_kib,
+            mem_available_kib,
+            memory_block_size,
+            hotplugged_blocks_online,
+        ),
     )
 }
 
@@ -105,7 +215,7 @@ impl Scripted {
     }
 
     /// Returns the bytes that the host wrote.
-    fn output(&self) -> Vec<u8> {
+    pub(crate) fn output(&self) -> Vec<u8> {
         self.0.lock().unwrap().output.clone()
     }
 }
@@ -238,7 +348,7 @@ pub(crate) fn responding(answer: Answer) -> (ControlSession, Requests) {
 }
 
 /// Splits the host's writes into (record type, sequence, application frame) tuples.
-fn host_records(output: &[u8]) -> Vec<(u8, u64, Vec<u8>)> {
+pub(crate) fn host_records(output: &[u8]) -> Vec<(u8, u64, Vec<u8>)> {
     let mut records = Vec::new();
     let mut rest = output;
     while !rest.is_empty() {
@@ -650,6 +760,601 @@ fn records_that_the_protocol_does_not_allow_fail_closed() {
             Err(SessionError::Closed)
         ));
     }
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn resources_requests_reach_the_guest_and_report_their_state_or_refusal() {
+    let (mut session, requests) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![resources_frame(id, 4, 8, 131_072, 65_536)],
+        _ => vec![ready_frame(id, &[])],
+    }));
+    let state = session
+        .set_resources(&ResourceRequest::new(Some(4)), deadline())
+        .unwrap();
+    assert_eq!(
+        state,
+        ResourceState {
+            online_cpus: 4,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        }
+    );
+    let state = session
+        .set_resources(&ResourceRequest::new(None), deadline())
+        .unwrap();
+    assert_eq!(state.online_cpus, 4);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            (RESOURCES, vec![1, 0, 0, 0, 4, 0, 0, 0]),
+            (RESOURCES, vec![1, 0, 0, 0, 0, 0, 0, 0]),
+        ]
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![encode(
+            id,
+            Frame::Error {
+                status: 22,
+                category: b"invalid-request",
+            },
+        )],
+        _ => Vec::new(),
+    }));
+    let error = session
+        .set_resources(&ResourceRequest::new(Some(9)), deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent did not apply the resources request: invalid-request (status 22)",
+        "a refused resources request",
+    );
+
+    let (mut session, _) = responding(Box::new(|_, id| vec![ready_frame(id, &[1, 0])]));
+    let error = session
+        .set_resources(&ResourceRequest::new(Some(4)), deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent's resources reply is invalid: the resources reply must be 28 or 40 \
+         bytes",
+        "a malformed resources reply",
+    );
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn version_two_resources_requests_send_memory_changes_and_decode_their_state() {
+    let (mut session, requests) = responding(Box::new(|kind, id| match kind {
+        RESOURCES => vec![resources_v2_frame(
+            id,
+            4,
+            8,
+            131_072,
+            65_536,
+            0x0800_0000,
+            3,
+        )],
+        _ => vec![ready_frame(id, &[])],
+    }));
+    let state = session
+        .set_resources(
+            &ResourceRequest::new(Some(4)).with_memory(MemoryChange::new(
+                0x8000_0000,
+                0x0800_0000,
+                MemoryAction::Add,
+            )),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(
+        state,
+        ResourceState {
+            online_cpus: 4,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: Some(0x0800_0000),
+            hotplugged_blocks_online: Some(3),
+        }
+    );
+    session
+        .set_resources(
+            &ResourceRequest::new(None).with_memory(MemoryChange::new(
+                0xf000_0000,
+                0x1000_0000,
+                MemoryAction::Remove,
+            )),
+            deadline(),
+        )
+        .unwrap();
+    let expected = [
+        (
+            RESOURCES,
+            [
+                &2u16.to_le_bytes()[..],
+                &0u16.to_le_bytes(),
+                &4u32.to_le_bytes(),
+                &0x8000_0000u64.to_le_bytes(),
+                &0x0800_0000u64.to_le_bytes(),
+                &[1, 0, 0, 0, 0, 0, 0, 0][..],
+            ]
+            .concat(),
+        ),
+        (
+            RESOURCES,
+            [
+                &2u16.to_le_bytes()[..],
+                &0u16.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0xf000_0000u64.to_le_bytes(),
+                &0x1000_0000u64.to_le_bytes(),
+                &[2, 0, 0, 0, 0, 0, 0, 0][..],
+            ]
+            .concat(),
+        ),
+    ];
+    assert_eq!(*requests.lock().unwrap(), expected);
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn an_execution_event_can_be_a_resources_reply() {
+    let (mut session, wire) = ready();
+    session
+        .start_exec(7, &workload(&["/bin/cat"]), deadline())
+        .unwrap();
+    session
+        .request_resources(&ResourceRequest::new(Some(3)), deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    let (resource_id, _) = Frame::decode(&records.last().unwrap().2).unwrap();
+    assert_ne!(resource_id, 7);
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        1,
+        &resources_frame(resource_id, 3, 8, 131_072, 65_536),
+    )]);
+    assert_eq!(
+        session.next_exec_event(7, Some(deadline())).unwrap(),
+        ExecEvent::Resources(Ok(ResourceState {
+            online_cpus: 3,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: None,
+            hotplugged_blocks_online: None,
+        }))
+    );
+    // A reply of another ID that was never requested is still a violation.
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        2,
+        &resources_frame(resource_id, 3, 8, 131_072, 65_536),
+    )]);
+    assert_violation(
+        &session.next_exec_event(7, Some(deadline())).unwrap_err(),
+        "the guest agent returned a mismatched request ID",
+        "a repeated resources reply",
+    );
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn a_version_two_resources_reply_during_an_execution_reports_its_memory_state() {
+    let (mut session, wire) = ready();
+    session
+        .start_exec(7, &workload(&["/bin/cat"]), deadline())
+        .unwrap();
+    session
+        .request_resources(
+            &ResourceRequest::new(None).with_memory(MemoryChange::new(
+                0x8000_0000,
+                0x0800_0000,
+                MemoryAction::Add,
+            )),
+            deadline(),
+        )
+        .unwrap();
+    let records = host_records(&wire.output());
+    let frame = &records.last().unwrap().2;
+    assert_eq!(
+        &frame[24..],
+        &[
+            &2u16.to_le_bytes()[..],
+            &0u16.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &0x8000_0000u64.to_le_bytes(),
+            &0x0800_0000u64.to_le_bytes(),
+            &[1, 0, 0, 0, 0, 0, 0, 0][..],
+        ]
+        .concat()[..]
+    );
+    let (resource_id, _) = Frame::decode(frame).unwrap();
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        1,
+        &resources_v2_frame(resource_id, 3, 8, 131_072, 65_536, 0x0800_0000, 1),
+    )]);
+    assert_eq!(
+        session.next_exec_event(7, Some(deadline())).unwrap(),
+        ExecEvent::Resources(Ok(ResourceState {
+            online_cpus: 3,
+            possible_cpus: 8,
+            mem_total_kib: 131_072,
+            mem_available_kib: 65_536,
+            memory_block_size: Some(0x0800_0000),
+            hotplugged_blocks_online: Some(1),
+        }))
+    );
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn service_requests_decode_state_list_and_chunked_logs() {
+    let entry = service_running("svc", 42, 1234);
+    let reply_entry = entry.clone();
+    let (mut session, requests) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_START,
+            &protocol::ServiceReplyPayload::State(reply_entry.clone()),
+        )],
+        _ => Vec::new(),
+    }));
+    let reply = session
+        .service(
+            protocol::SERVICE_OP_START,
+            b"service-payload",
+            None,
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(
+        reply,
+        ServiceReply::State(ServiceState {
+            name: "svc".to_owned(),
+            running: true,
+            pid: Some(42),
+            exit_code: None,
+            signal: None,
+        })
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [(SERVICE, b"service-payload".to_vec())]
+    );
+
+    let listed = vec![
+        service_running("a", 7, 99),
+        service_exited("b-2", None, Some(15)),
+    ];
+    let listed_reply = listed.clone();
+    let (mut session, _) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(listed_reply.clone()),
+        )],
+        _ => Vec::new(),
+    }));
+    let reply = session
+        .service(
+            protocol::SERVICE_OP_LIST,
+            &protocol::encode_service_list(),
+            None,
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(
+        reply,
+        ServiceReply::States(vec![
+            ServiceState {
+                name: "a".to_owned(),
+                running: true,
+                pid: Some(7),
+                exit_code: None,
+                signal: None,
+            },
+            ServiceState {
+                name: "b-2".to_owned(),
+                running: false,
+                pid: None,
+                exit_code: None,
+                signal: Some(15),
+            },
+        ])
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 0,
+                    bytes: b"he".to_vec(),
+                },
+            ),
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 2,
+                    bytes: b"llo".to_vec(),
+                },
+            ),
+        ],
+        _ => Vec::new(),
+    }));
+    assert_eq!(
+        session
+            .service(protocol::SERVICE_OP_LOG, b"log", Some(5), deadline())
+            .unwrap(),
+        ServiceReply::Log(b"hello".to_vec())
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![encode(
+            id,
+            Frame::Error {
+                status: 17,
+                category: b"service-exists",
+            },
+        )],
+        _ => Vec::new(),
+    }));
+    let error = session
+        .service(protocol::SERVICE_OP_START, b"start", None, deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent did not apply the service request: service-exists (status 17)",
+        "a refused service request",
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![encode(id, Frame::Busy)],
+        _ => Vec::new(),
+    }));
+    let error = session
+        .service(protocol::SERVICE_OP_LIST, b"list", None, deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent did not apply the service request: busy (status 16)",
+        "a busy service request",
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 0,
+                    bytes: b"he".to_vec(),
+                },
+            ),
+            service_ready_frame(
+                id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 3,
+                    bytes: b"lo".to_vec(),
+                },
+            ),
+        ],
+        _ => Vec::new(),
+    }));
+    let error = session
+        .service(protocol::SERVICE_OP_LOG, b"log", Some(5), deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent's service reply is invalid: the log chunks are not contiguous",
+        "non-contiguous service log chunks",
+    );
+
+    let (mut session, _) = responding(Box::new(|kind, id| match kind {
+        SERVICE => vec![service_ready_frame(
+            id,
+            protocol::SERVICE_OP_LOG,
+            &protocol::ServiceReplyPayload::Log {
+                total_len: 6,
+                offset: 0,
+                bytes: b"hello".to_vec(),
+            },
+        )],
+        _ => Vec::new(),
+    }));
+    let error = session
+        .service(protocol::SERVICE_OP_LOG, b"log", Some(5), deadline())
+        .unwrap_err();
+    assert_violation(
+        &error,
+        "the guest agent's service reply is invalid: the log exceeds the requested length",
+        "a service log longer than requested",
+    );
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn a_service_reply_during_an_execution_is_its_own_event() {
+    let (mut session, wire) = ready();
+    session
+        .start_exec(7, &workload(&["/bin/cat"]), deadline())
+        .unwrap();
+    let list = protocol::encode_service_list();
+    session
+        .request_service(protocol::SERVICE_OP_LIST, &list, None, deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    let frame = &records.last().unwrap().2;
+    assert_eq!(frame[5], SERVICE);
+    let (service_id, _) = Frame::decode(frame).unwrap();
+    assert_ne!(service_id, 7);
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        1,
+        &service_ready_frame(
+            service_id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(vec![service_running("svc", 9, 1)]),
+        ),
+    )]);
+    assert_eq!(
+        session.next_exec_event(7, Some(deadline())).unwrap(),
+        ExecEvent::Service(Ok(ServiceReply::States(vec![ServiceState {
+            name: "svc".to_owned(),
+            running: true,
+            pid: Some(9),
+            exit_code: None,
+            signal: None,
+        }])))
+    );
+
+    session
+        .request_service(protocol::SERVICE_OP_LIST, &list, None, deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    let (busy_id, _) = Frame::decode(&records.last().unwrap().2).unwrap();
+    wire.supply(&[outer(OUTER_DATA, 1, 2, &encode(busy_id, Frame::Busy))]);
+    assert_eq!(
+        session.next_exec_event(7, Some(deadline())).unwrap(),
+        ExecEvent::Service(Err(ServiceRejected::new(16, "busy")))
+    );
+
+    // A chunked log reply is accumulated across its frames.
+    let log = protocol::encode_service_log("svc", 5).unwrap();
+    session
+        .request_service(protocol::SERVICE_OP_LOG, &log, Some(5), deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    let (log_id, _) = Frame::decode(&records.last().unwrap().2).unwrap();
+    wire.supply(&[
+        outer(
+            OUTER_DATA,
+            1,
+            3,
+            &service_ready_frame(
+                log_id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 0,
+                    bytes: b"he".to_vec(),
+                },
+            ),
+        ),
+        outer(
+            OUTER_DATA,
+            1,
+            4,
+            &service_ready_frame(
+                log_id,
+                protocol::SERVICE_OP_LOG,
+                &protocol::ServiceReplyPayload::Log {
+                    total_len: 5,
+                    offset: 2,
+                    bytes: b"llo".to_vec(),
+                },
+            ),
+        ),
+    ]);
+    assert_eq!(
+        session.next_exec_event(7, Some(deadline())).unwrap(),
+        ExecEvent::Service(Ok(ServiceReply::Log(b"hello".to_vec())))
+    );
+
+    // A pending service reply is discarded after the execution ends.
+    session
+        .request_service(protocol::SERVICE_OP_LIST, &list, None, deadline())
+        .unwrap();
+    let records = host_records(&wire.output());
+    let (pending_id, _) = Frame::decode(&records.last().unwrap().2).unwrap();
+    wire.supply(&[outer(
+        OUTER_DATA,
+        1,
+        5,
+        &service_ready_frame(
+            pending_id,
+            protocol::SERVICE_OP_LIST,
+            &protocol::ServiceReplyPayload::List(Vec::new()),
+        ),
+    )]);
+    assert!(session.has_pending_services());
+    session.discard_pending(deadline()).unwrap();
+    assert!(!session.has_pending_services());
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn a_stop_skips_the_reply_of_a_pending_service_request() {
+    let service = Arc::new(Mutex::new(0));
+    let captured = Arc::clone(&service);
+    let (mut session, _) = responding(Box::new(move |kind, id| match kind {
+        SERVICE => {
+            *captured.lock().unwrap() = id;
+            Vec::new()
+        }
+        STOP => vec![
+            service_ready_frame(
+                *captured.lock().unwrap(),
+                protocol::SERVICE_OP_LIST,
+                &protocol::ServiceReplyPayload::List(Vec::new()),
+            ),
+            encode(id, Frame::Stopped),
+        ],
+        _ => Vec::new(),
+    }));
+    session
+        .request_service(
+            protocol::SERVICE_OP_LIST,
+            &protocol::encode_service_list(),
+            None,
+            deadline(),
+        )
+        .unwrap();
+    assert!(session.has_pending_services());
+    session.stop(deadline()).unwrap();
+    assert!(!session.has_pending_services());
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn a_stop_skips_the_reply_of_a_pending_resources_request() {
+    let resources = Arc::new(Mutex::new(0));
+    let captured = Arc::clone(&resources);
+    let (mut session, _) = responding(Box::new(move |kind, id| match kind {
+        RESOURCES => {
+            *captured.lock().unwrap() = id;
+            Vec::new()
+        }
+        STOP => vec![
+            resources_frame(*captured.lock().unwrap(), 4, 8, 1, 1),
+            encode(id, Frame::Stopped),
+        ],
+        _ => Vec::new(),
+    }));
+    session
+        .request_resources(&ResourceRequest::new(Some(4)), deadline())
+        .unwrap();
+    assert!(session.has_pending_resources());
+    session.stop(deadline()).unwrap();
+    assert!(!session.has_pending_resources());
 }
 
 #[test]

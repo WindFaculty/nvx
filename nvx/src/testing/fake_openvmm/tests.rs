@@ -245,6 +245,65 @@ fn runs_boot_or_restore_without_a_lifecycle() {
 }
 
 #[test]
+fn cold_runs_take_memory_capacity_management_and_vsock() {
+    let (_temporary, options) = parse_run(&run_with(&[
+        "--memory",
+        "128M",
+        "--memory-capacity",
+        "512M",
+        "--kernel",
+        "{dir}/vmlinux",
+        "--initrd",
+        "{dir}/initramfs.cpio.gz",
+        "--virtio-console",
+        "console",
+        "--microvm-management",
+        "{dir}/openvmm-mgmt.sock",
+        "--virtio-vsock-path",
+        "{dir}/vsock.sock",
+    ]));
+    assert!(options.is_ok(), "{:?}", options.err());
+}
+
+#[test]
+fn cold_runs_refuse_socket_paths_that_do_not_fit_an_af_unix_address() {
+    let long = format!("{{dir}}/{}", "x".repeat(120));
+    let boot = run_with(&[
+        "--memory",
+        "128M",
+        "--kernel",
+        "{dir}/vmlinux",
+        "--initrd",
+        "{dir}/initramfs.cpio.gz",
+        "--virtio-console",
+        "console",
+        "--microvm-management",
+        &long,
+    ]);
+    let (_temporary, options) = parse_run(&boot);
+    let error = options.err().unwrap();
+    assert!(error.contains("management socket"), "{error}");
+    assert!(error.contains("108"), "{error}");
+    // A socket directory keeps the socket path short.
+    let short = run_with(&[
+        "--memory",
+        "128M",
+        "--kernel",
+        "{dir}/vmlinux",
+        "--initrd",
+        "{dir}/initramfs.cpio.gz",
+        "--virtio-console",
+        "console",
+        "--microvm-management",
+        "{dir}/0123456789abcdef.m.sock",
+        "--virtio-vsock-path",
+        "{dir}/0123456789abcdef.v",
+    ]);
+    let (_temporary, options) = parse_run(&short);
+    assert!(options.is_ok(), "{:?}", options.err());
+}
+
+#[test]
 fn runs_refuse_what_their_boot_or_restore_does_not_take() {
     const KERNEL: [&str; 4] = [
         "--kernel",
@@ -328,10 +387,16 @@ fn runs_refuse_what_their_boot_or_restore_does_not_take() {
             boot(&["--memory-capacity", "2"]),
             "--memory-capacity must be given in MiB",
         ),
-        // As OpenVMM does, only a capture reserves a memory capacity.
+        // A cold boot's memory capacity must be aligned to 128 MiB and at least --memory, as
+        // the capture's is.
         (
-            boot(&["--memory-capacity", "1024M"]),
-            "--memory-capacity requires --snapshot-destination",
+            boot(&["--memory-capacity", "100M"]),
+            "--memory-capacity must be a multiple of 128 MiB no smaller than --memory",
+        ),
+        (
+            restore(&["--virtio-vsock-path", "{dir}/vsock.sock"]),
+            "microVM snapshots do not support virtio-vsock; capture or restore without \
+             --virtio-vsock-path",
         ),
         (
             boot(&["--cpu-profile", "host", "--cpu-profile", "auto"]),
@@ -1358,4 +1423,305 @@ fn version_2_workloads_run_alone_and_end_on_cancel_or_stop() {
     assert_eq!(host.next(), Reply::Exit(4, 137, v2::Outcome::Cancelled));
     assert_eq!(host.next(), Reply::Stopped(5));
     assert!(host.fake.join().unwrap());
+}
+
+/// End-to-end tests of the host's resources API against the fake guest agent.
+#[cfg(feature = "agent")]
+mod agent_resources {
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::host::agent::{
+        Agent, AgentErrorKind, ExecEvent, MemoryAction, MemoryChange, Outcome as WorkloadOutcome,
+        ResourceRequest, Workload,
+    };
+    use crate::host::platform::Transport;
+    use crate::host::session::ControlSession;
+
+    /// One direction of an in-memory byte stream.
+    #[derive(Default)]
+    struct Queue {
+        /// Bytes that the peer wrote and this side has not read.
+        bytes: Mutex<VecDeque<u8>>,
+        /// Wakes readers when bytes arrive or the peer closes.
+        ready: Condvar,
+        /// Whether the peer closed its end.
+        closed: AtomicBool,
+    }
+
+    /// One end of an in-memory duplex stream between the host and the fake guest.
+    struct Endpoint {
+        /// Bytes that the peer wrote.
+        incoming: Arc<Queue>,
+        /// Bytes that this side writes to the peer.
+        outgoing: Arc<Queue>,
+    }
+
+    impl Endpoint {
+        /// Returns a connected pair of endpoints.
+        fn pair() -> (Self, Self) {
+            let first = Arc::new(Queue::default());
+            let second = Arc::new(Queue::default());
+            (
+                Self {
+                    incoming: second.clone(),
+                    outgoing: first.clone(),
+                },
+                Self {
+                    incoming: first,
+                    outgoing: second,
+                },
+            )
+        }
+
+        /// Reads at least one byte, waiting at most `timeout`.
+        fn read_timeout(
+            &mut self,
+            buffer: &mut [u8],
+            timeout: Option<Duration>,
+        ) -> io::Result<usize> {
+            let deadline = timeout.map(|timeout| Instant::now() + timeout);
+            let mut bytes = self.incoming.bytes.lock().unwrap();
+            loop {
+                if !bytes.is_empty() {
+                    let count = buffer.len().min(bytes.len());
+                    for slot in &mut buffer[..count] {
+                        *slot = bytes.pop_front().unwrap();
+                    }
+                    return Ok(count);
+                }
+                if self.incoming.closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                match deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        let (guard, _) = self
+                            .incoming
+                            .ready
+                            .wait_timeout(bytes, deadline - now)
+                            .unwrap();
+                        bytes = guard;
+                    }
+                    None => bytes = self.incoming.ready.wait(bytes).unwrap(),
+                }
+            }
+        }
+
+        /// Writes all of `data`, failing once the peer closed.
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            if self.outgoing.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.outgoing
+                .bytes
+                .lock()
+                .unwrap()
+                .extend(data.iter().copied());
+            self.outgoing.ready.notify_all();
+            Ok(())
+        }
+    }
+
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            self.outgoing.closed.store(true, Ordering::Release);
+            self.outgoing.ready.notify_all();
+        }
+    }
+
+    impl Read for Endpoint {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read_timeout(buffer, None)
+        }
+    }
+
+    impl Write for Endpoint {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.write_all(data)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Pending for Endpoint {
+        fn pending(&mut self) -> io::Result<bool> {
+            Ok(!self.incoming.bytes.lock().unwrap().is_empty()
+                || self.incoming.closed.load(Ordering::Acquire))
+        }
+    }
+
+    /// The host's transport over an [`Endpoint`].
+    struct EndpointTransport(Endpoint);
+
+    impl Transport for EndpointTransport {
+        fn read(&mut self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+            self.0.read_timeout(buffer, timeout)
+        }
+
+        fn write_all(&mut self, data: &[u8], _timeout: Option<Duration>) -> io::Result<()> {
+            self.0.write_all(data)
+        }
+    }
+
+    /// Returns a connected host session to a fake managed guest, its thread, and the temporary
+    /// directory that the fake's command line names.
+    fn attach_session() -> (ControlSession, thread::JoinHandle<bool>, tempfile::TempDir) {
+        let managed = boot_with(
+            "nvx_mode=managed nvx_identity=1000:1001",
+            &[
+                "--virtio-console",
+                "none",
+                "--microvm-control-console",
+                "listen={dir}/control.sock",
+                "--microvm-control-auth-stdin",
+                "--microvm-report",
+                "{dir}/outcome.json",
+            ],
+        );
+        let (directory, options) = parse_run_in(&managed, private_directory);
+        let options = options.unwrap();
+        let (client, mut server) = Endpoint::pair();
+        let capability = [7; CAPABILITY_LEN];
+        let fake = thread::spawn(move || {
+            let mut guest = Guest::new(&options);
+            let flow = serve_client(&mut server, &options, &capability, 1, &mut guest);
+            matches!(flow, Flow::Exit)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let session =
+            ControlSession::attach(Box::new(EndpointTransport(client)), &capability, deadline)
+                .unwrap();
+        (session, fake, directory)
+    }
+
+    /// Returns an agent of a fresh fake managed guest, its thread, and the temporary directory.
+    fn attach() -> (Agent, thread::JoinHandle<bool>, tempfile::TempDir) {
+        let (session, fake, directory) = attach_session();
+        (Agent::from_session(session), fake, directory)
+    }
+
+    #[test]
+    fn resources_requests_work_while_idle_and_during_executions() {
+        let (mut agent, fake, _directory) = attach();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let state = agent
+            .set_resources(&ResourceRequest::new(None), deadline)
+            .unwrap();
+        assert_eq!((state.online_cpus, state.possible_cpus), (8, 8));
+        assert_eq!(
+            (state.mem_total_kib, state.mem_available_kib),
+            (128 * 1024, 64 * 1024)
+        );
+        let state = agent
+            .set_resources(&ResourceRequest::new(Some(4)), deadline)
+            .unwrap();
+        assert_eq!(state.online_cpus, 4);
+
+        let workload = Workload::new(["/bin/sh", "-c", "sleep 500; echo done"]);
+        let mut execution = agent.exec(&workload, deadline).unwrap();
+        execution
+            .request_resources(&ResourceRequest::new(Some(6)), deadline)
+            .unwrap();
+        let mut stdout = Vec::new();
+        let mut resources = None;
+        let exited = loop {
+            match execution.next_event(Some(deadline)).unwrap() {
+                ExecEvent::Stdout(data) => stdout.extend(data),
+                ExecEvent::Resources(result) => resources = Some(result),
+                ExecEvent::Exit { outcome, status } => break (outcome, status),
+                event => panic!("unexpected {event:?}"),
+            }
+        };
+        assert_eq!(stdout, b"done\n");
+        assert_eq!(exited, (WorkloadOutcome::Exit, 0));
+        let state = resources
+            .expect("the guest answered the resources request")
+            .unwrap();
+        assert_eq!((state.online_cpus, state.possible_cpus), (6, 8));
+        drop(execution);
+
+        let state = agent
+            .set_resources(&ResourceRequest::new(None), deadline)
+            .unwrap();
+        assert_eq!(state.online_cpus, 6);
+        agent.stop(deadline).unwrap();
+        assert!(fake.join().unwrap());
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_resources_payloads_are_refused() {
+        // A malformed payload on the wire still reaches the fake, which refuses it.
+        let (mut session, fake, _directory) = attach_session();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = v2::Frame::Resources(b"bad").encode(1).unwrap();
+        session.connection.send(&frame, Some(deadline)).unwrap();
+        let reply = session.connection.receive(Some(deadline)).unwrap();
+        let (id, decoded) = v2::Frame::decode(&reply).unwrap();
+        assert_eq!(id, 1);
+        match decoded {
+            v2::Frame::Error { status, category } => {
+                assert_eq!(status, 22);
+                assert_eq!(category, b"invalid-request");
+            }
+            frame => panic!("unexpected {frame:?}"),
+        }
+        drop(session);
+        assert!(!fake.join().unwrap());
+
+        // An online CPU count beyond the guest's possible CPUs is refused too.
+        let (mut agent, fake, _directory) = attach();
+        let error = agent
+            .set_resources(&ResourceRequest::new(Some(9)), deadline)
+            .unwrap_err();
+        assert_eq!(error.kind(), AgentErrorKind::Protocol);
+        assert!(error.to_string().contains("invalid-request"), "{error}");
+        drop(agent);
+        assert!(!fake.join().unwrap());
+    }
+
+    #[test]
+    fn memory_requests_plug_and_unplug_blocks_in_the_fake_guest() {
+        let (mut agent, fake, _directory) = attach();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let block = 128 << 20;
+        let state = agent
+            .set_resources(
+                &ResourceRequest::new(None).with_memory(MemoryChange::new(
+                    0x8000_0000,
+                    block,
+                    MemoryAction::Add,
+                )),
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(state.memory_block_size, Some(block));
+        assert_eq!(state.hotplugged_blocks_online, Some(1));
+        assert_eq!(state.mem_total_kib, 256 * 1024);
+        let state = agent
+            .set_resources(
+                &ResourceRequest::new(None).with_memory(MemoryChange::new(
+                    0x8000_0000,
+                    block,
+                    MemoryAction::Remove,
+                )),
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(state.hotplugged_blocks_online, Some(0));
+        assert_eq!(state.mem_total_kib, 128 * 1024);
+        agent.stop(deadline).unwrap();
+        assert!(fake.join().unwrap());
+    }
 }

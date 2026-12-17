@@ -21,12 +21,50 @@ pub(super) fn missing(name: &str) -> PathBuf {
     std::env::temp_dir().join("nvx-config-missing").join(name)
 }
 
-// OpenVMM takes `--memory-capacity` only with `--snapshot-destination`, so a cold boot without a
-// capture cannot reserve a capacity, aligned or not.
+// A cold boot without a capture reserves an aligned memory capacity, renders
+// `--memory-capacity`, and refuses an unaligned or too small capacity or memory.
 #[test]
-fn cold_boot_refuses_a_memory_capacity_without_a_capture() {
-    for capacity in [512, 1024, 511, u64::MAX] {
+fn cold_boot_reserves_and_renders_an_aligned_memory_capacity() {
+    for (memory_mib, capacity) in [(512, 512), (512, 1024), (256, 512)] {
         let mut config = cold(blockless());
+        config.memory_mib = memory_mib;
+        config.boot.as_mut().unwrap().memory_capacity_mib = Some(capacity);
+        config.check().unwrap();
+        config.check_command_line().unwrap();
+        let arguments = config
+            .openvmm_arguments(
+                &runtime(),
+                "/control",
+                Path::new("/report"),
+                Some("/console"),
+            )
+            .unwrap();
+        assert_eq!(
+            values(&arguments, "--memory"),
+            [OsStr::new(&format!("{memory_mib}M"))]
+        );
+        assert_eq!(
+            values(&arguments, "--memory-capacity"),
+            [OsStr::new(&format!("{capacity}M"))]
+        );
+        assert_eq!(
+            values(&config.cold_arguments().unwrap(), "--memory-capacity"),
+            [OsStr::new(&format!("{capacity}M"))]
+        );
+    }
+}
+
+#[test]
+fn cold_boot_refuses_an_unaligned_or_too_small_memory_capacity() {
+    let over = (MAX_MEMORY_MIB / MEMORY_BLOCK_MIB + 1) * MEMORY_BLOCK_MIB;
+    for (memory_mib, capacity, expected) in [
+        (512, 511, "multiple of 128 MiB"),
+        (500, 512, "multiple of 128 MiB"),
+        (512, 384, "below VmConfig.memory_mib"),
+        (512, over, "exceeds"),
+    ] {
+        let mut config = cold(blockless());
+        config.memory_mib = memory_mib;
         config.boot.as_mut().unwrap().memory_capacity_mib = Some(capacity);
         let arguments = config.openvmm_arguments(
             &runtime(),
@@ -40,11 +78,179 @@ fn cold_boot_refuses_a_memory_capacity_without_a_capture() {
             arguments.map(|_| ()),
         ] {
             let error = result.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported, "{capacity}: {error}");
-            for field in ["Boot.memory_capacity_mib", "CaptureConfig.memory.capacity"] {
-                assert!(error.to_string().contains(field), "{error}");
-            }
+            assert_eq!(
+                error.kind(),
+                ErrorKind::Unsupported,
+                "{memory_mib}/{capacity}: {error}"
+            );
+            assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+}
+
+#[test]
+fn cold_boot_renders_management_and_vsock_only_when_enabled() {
+    for management in [false, true] {
+        for vsock in [false, true] {
+            let mut config = cold(blockless());
+            config.management = management;
+            config.vsock = vsock;
+            config.check().unwrap();
+            config.check_command_line().unwrap();
+            let report = Path::new("/vms/box/outcome.json");
+            let arguments = config
+                .openvmm_arguments(&runtime(), "/control", report, Some("/console"))
+                .unwrap();
+            let dir = report.parent().unwrap();
+            let rpc = dir.join("openvmm-mgmt.sock");
+            let rpc_value = rpc.display().to_string();
+            let vsock_path = dir.join("vsock.sock");
+            if management {
+                assert_eq!(
+                    values(&arguments, "--microvm-management"),
+                    [OsStr::new(&rpc_value)]
+                );
+            } else {
+                assert!(values(&arguments, "--microvm-management").is_empty());
+            }
+            if vsock {
+                assert_eq!(
+                    values(&arguments, "--virtio-vsock-path"),
+                    [vsock_path.as_os_str()]
+                );
+            } else {
+                assert!(values(&arguments, "--virtio-vsock-path").is_empty());
+            }
+            let cold = config.cold_arguments().unwrap();
+            assert_eq!(
+                values(&cold, "--microvm-management").len(),
+                usize::from(management)
+            );
+            assert_eq!(
+                values(&cold, "--virtio-vsock-path").len(),
+                usize::from(vsock)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_socket_directory_renders_short_management_and_vsock_sockets() {
+    let sockets = PathBuf::from("/nvx-sockets");
+    let deep = PathBuf::from(format!("/{}", "deep-directory-".repeat(12)));
+    let report = deep.join("outcome.json");
+    assert!(deep.join("openvmm-mgmt.sock").to_str().unwrap().len() >= 108);
+    let (management, vsock) = crate::host::vm_directory::socket_paths(&deep, Some(&sockets));
+    assert!(management.to_str().unwrap().len() < 108);
+    assert!(vsock.to_str().unwrap().len() <= 96);
+    let mut config = cold(blockless());
+    config.management = true;
+    config.vsock = true;
+    config.socket_directory = Some(sockets.clone());
+    config.check().unwrap();
+    config.check_command_line().unwrap();
+    let arguments = config
+        .openvmm_arguments(&runtime(), "/control", &report, Some("/console"))
+        .unwrap();
+    assert_eq!(
+        values(&arguments, "--microvm-management"),
+        [management.as_os_str()]
+    );
+    assert_eq!(
+        values(&arguments, "--virtio-vsock-path"),
+        [vsock.as_os_str()]
+    );
+}
+
+#[test]
+fn a_socket_directory_too_long_for_its_socket_paths_is_refused() {
+    let mut config = cold(blockless());
+    config.management = true;
+    config.socket_directory = Some(PathBuf::from("d".repeat(84)));
+    let error = config.check().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("management socket"), "{error}");
+    assert!(error.to_string().contains("108"), "{error}");
+    assert!(error.to_string().contains(&"d".repeat(84)), "{error}");
+    config.management = false;
+    config.vsock = true;
+    config.socket_directory = Some(PathBuf::from("d".repeat(78)));
+    let error = config.check().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error.to_string().contains("virtio-vsock base path"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("108"), "{error}");
+    config.socket_directory = Some(PathBuf::from("d".repeat(77)));
+    config.check().unwrap();
+}
+
+#[test]
+fn cold_boot_refuses_vsock_captures_and_restores() {
+    let mut captured = captured();
+    captured.vsock = true;
+    for result in [
+        captured.check(),
+        captured.check_command_line(),
+        captured
+            .openvmm_arguments(
+                &runtime(),
+                "/control",
+                Path::new("/report"),
+                Some("/console"),
+            )
+            .map(|_| ()),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.to_string().contains("VmConfig.vsock"), "{error}");
+    }
+    let restore = VmConfig {
+        vsock: true,
+        socket_directory: None,
+        boot: None,
+        ..blockless()
+    };
+    let error = restore.check().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("VmConfig.vsock"), "{error}");
+}
+
+#[test]
+fn management_and_vsock_paths_must_fit_an_af_unix_socket_address() {
+    let long_dir = PathBuf::from(format!("/{}", "d".repeat(100)));
+    let report = long_dir.join("outcome.json");
+    for (management, vsock, option) in [
+        (true, false, "--microvm-management"),
+        (false, true, "--virtio-vsock-path"),
+        (true, true, "--microvm-management"),
+    ] {
+        let mut config = cold(blockless());
+        config.management = management;
+        config.vsock = vsock;
+        config.check().unwrap();
+        let error = config
+            .openvmm_arguments(&runtime(), "/control", &report, Some("/console"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{option}: {error}");
+        assert!(error.to_string().contains("108"), "{error}");
+        assert!(
+            error.to_string().contains("openvmm-mgmt.sock")
+                || error.to_string().contains("vsock.sock"),
+            "{error}"
+        );
+        assert!(
+            config
+                .openvmm_arguments(
+                    &runtime(),
+                    "/control",
+                    Path::new("/report"),
+                    Some("/console")
+                )
+                .is_ok(),
+            "{option}"
+        );
     }
 }
 
@@ -89,6 +295,9 @@ fn blockless() -> VmConfig {
         network: None,
         filesystem: None,
         console: ConsoleAttachment::Listener,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: None,
     }
 }

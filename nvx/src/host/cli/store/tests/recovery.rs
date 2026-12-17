@@ -380,6 +380,8 @@ mod process {
                 capability: *prepared.capability().as_bytes(),
                 process: process.reference().clone(),
                 runtime,
+                management: prepared.outputs().management.clone(),
+                vsock: prepared.outputs().vsock.clone(),
             })
             .unwrap();
         files::replace(&locked, StateFile::Journal, &journal).unwrap();

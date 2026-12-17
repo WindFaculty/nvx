@@ -1,0 +1,361 @@
+use std::os::unix::process::ExitStatusExt;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::guest::init::{self, Exec, ExecRequest, StartFailure};
+use crate::guest::managed_agent::seam::Paths;
+use crate::guest::managed_agent::seam::tests::TestSystem;
+use crate::guest::managed_agent::tests::isolate_process_test;
+use crate::guest::sys::{self, ProcessId};
+
+use super::*;
+
+fn config() -> AgentConfig {
+    AgentConfig {
+        uid: c"1000".to_owned(),
+        gid: c"1000".to_owned(),
+        user: c"workload".to_owned(),
+        home: c"/home/workload".to_owned(),
+        restored_proxy: None,
+        root_workload: false,
+    }
+}
+
+fn start_service_process(mut request: ExecRequest) -> Result<Exec, StartFailure> {
+    assert!(request.isolate, "a service must isolate its namespaces");
+    assert!(!request.input, "a service must not stream standard input");
+    // The test's fake cgroup directory is not a real cgroup, and an unprivileged test process
+    // cannot enter new namespaces.
+    request.cgroup = None;
+    request.isolate = false;
+    init::Exec::start_simulated(request, None)
+}
+
+fn test_system() -> TestSystem {
+    let mut system = TestSystem::new(Paths::default());
+    system.direct_starter = Some(start_service_process);
+    system
+}
+
+fn start(
+    services: &mut Services,
+    system: &mut TestSystem,
+    name: &str,
+    command: &str,
+    env: &[(&str, &str)],
+) -> Result<ServiceEntry, ServiceError> {
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    services.start(system, &config(), name, command, None, &env)
+}
+
+fn reap(services: &mut Services, system: &mut TestSystem) {
+    while let Some(reaped) = sys::reap_any_nonblocking() {
+        services.observe(
+            reaped.process.raw().unsigned_abs(),
+            ExitStatus::from_raw(reaped.wait_status),
+        );
+    }
+    services.pump(system);
+}
+
+fn cleanup(services: &mut Services, system: &mut TestSystem) {
+    services.kill_all(system);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        reap(services, system);
+        services.retire_service_cgroups();
+        services.retire_retiring();
+        if services
+            .entries
+            .iter()
+            .all(|service| !service.is_running() && service.exec.is_none())
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "a killed service did not exit");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn is_running(status: ServiceStatus) -> bool {
+    matches!(status, ServiceStatus::Running { .. })
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the service made no progress");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_ring_log_keeps_the_newest_bytes_and_truncates_the_oldest() {
+    let mut log = RingLog::default();
+    log.append(b"hello");
+    assert_eq!(log.tail(10), b"hello");
+    assert_eq!(log.tail(2), b"lo");
+    log.append(&vec![b'x'; SERVICE_MAX_LOG_BYTES as usize]);
+    assert_eq!(log.tail(4), b"xxxx");
+    log.append(b"tail");
+    assert_eq!(log.tail(8), b"xxxxtail");
+    assert!(
+        log.bytes.len() <= SERVICE_MAX_LOG_BYTES as usize,
+        "ring log exceeds 1 MiB"
+    );
+}
+
+#[test]
+fn starting_a_service_lists_it_running() {
+    if isolate_process_test(
+        "NVX_SERVICE_START_CHILD",
+        "guest::managed_agent::service::tests::starting_a_service_lists_it_running",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    let entry = start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    let ServiceStatus::Running { pid, .. } = entry.status else {
+        panic!("the new service is not running: {entry:?}");
+    };
+    assert!(pid > 0);
+    assert_eq!(entry.name, "svc");
+    let listed = services.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0], entry);
+    assert!(services.has_running());
+    assert!(
+        system
+            .service_cgroup_events
+            .lock()
+            .unwrap()
+            .contains(&("svc".to_owned(), "prepare".to_owned()))
+    );
+    cleanup(&mut services, &mut system);
+    assert!(!services.has_running());
+}
+
+#[test]
+fn service_output_appends_to_its_ring_log() {
+    if isolate_process_test(
+        "NVX_SERVICE_LOG_CHILD",
+        "guest::managed_agent::service::tests::service_output_appends_to_its_ring_log",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    start(
+        &mut services,
+        &mut system,
+        "svc",
+        "printf out; printf err >&2; sleep 30",
+        &[],
+    )
+    .unwrap();
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        let log = services.log("svc", 1024).unwrap();
+        log.windows(3).any(|window| window == b"out")
+            && log.windows(3).any(|window| window == b"err")
+    });
+    let log = services.log("svc", 1024).unwrap();
+    assert!(log.windows(3).any(|window| window == b"out"));
+    assert!(log.windows(3).any(|window| window == b"err"));
+    assert_eq!(services.log("svc", 2).unwrap().len(), 2);
+    assert!(matches!(
+        services.log("missing", 10),
+        Err(ServiceError::NotFound)
+    ));
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn stop_sigterm_ends_the_wrapper_with_143_and_leaves_no_orphan() {
+    if isolate_process_test(
+        "NVX_SERVICE_STOP_CHILD",
+        "guest::managed_agent::service::tests::stop_sigterm_ends_the_wrapper_with_143_and_leaves_no_orphan",
+    ) {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let marker = temporary.path().join("term");
+    let marker = marker.to_str().unwrap();
+    let ready_path = temporary.path().join("ready");
+    let ready = ready_path.to_str().unwrap();
+    let child_path = temporary.path().join("child");
+    let child = child_path.to_str().unwrap();
+    let mut system = test_system();
+    let mut services = Services::new();
+    // The inner shell traps SIGTERM and stays alive, as PID 1 of a PID namespace did before the
+    // wrapper: the wrapper must still end the service on stop, and the process group must not
+    // leave the background child behind.
+    let entry = start(
+        &mut services,
+        &mut system,
+        "svc",
+        "trap 'printf term > \"$MARKER\"; while :; do sleep 1; done' TERM; \
+         printf ready > \"$READY\"; sleep 30 & printf '%s' \"$!\" > \"$CHILD\"; \
+         while :; do sleep 1; done",
+        &[("MARKER", marker), ("READY", ready), ("CHILD", child)],
+    )
+    .unwrap();
+    let ServiceStatus::Running { .. } = entry.status else {
+        panic!("the service did not start");
+    };
+    wait_until(|| ready_path.exists() && child_path.exists());
+    let child_pid = std::fs::read_to_string(&child_path)
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let child = ProcessId::from_positive(child_pid).unwrap();
+    let started = Instant::now();
+    assert!(matches!(services.stop("svc", 5_000, 7, started), Ok(None)));
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        services.retire_service_cgroups();
+        services.retire_retiring();
+        services
+            .entries
+            .iter()
+            .all(|service| service.exec.is_none())
+    });
+    let status = services.list()[0].status;
+    assert!(
+        matches!(
+            status,
+            ServiceStatus::Exited {
+                exit_code: Some(143),
+                ..
+            } | ServiceStatus::Exited {
+                signal: Some(15),
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(
+        services.entries.iter().all(|service| !service.is_running()),
+        "the service still runs"
+    );
+    let events = system.service_cgroup_events.lock().unwrap().clone();
+    assert!(
+        events.contains(&("svc".to_owned(), "signal:15".to_owned())),
+        "{events:?}"
+    );
+    let replies = services.take_stop_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 7);
+    assert_eq!(replies[0].1.name, "svc");
+    assert!(!is_running(replies[0].1.status));
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        !ProcessId::live_userspace().unwrap().contains(&child)
+    });
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn a_service_that_exits_itself_reports_its_exit_code() {
+    if isolate_process_test(
+        "NVX_SERVICE_EXIT_CHILD",
+        "guest::managed_agent::service::tests::a_service_that_exits_itself_reports_its_exit_code",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    let entry = start(&mut services, &mut system, "svc", "exit 7", &[]).unwrap();
+    let ServiceStatus::Running { pid, .. } = entry.status else {
+        panic!("the service did not start");
+    };
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        !is_running(services.list()[0].status)
+    });
+    assert_eq!(
+        services.list()[0].status,
+        ServiceStatus::Exited {
+            exit_code: Some(7),
+            signal: None,
+        }
+    );
+    let process = ProcessId::from_positive(i64::from(pid)).unwrap();
+    assert!(!process.is_unreaped().unwrap(), "the leader is a zombie");
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn the_agent_limits_services_and_refuses_bad_duplicate_and_missing_names() {
+    if isolate_process_test(
+        "NVX_SERVICE_LIMITS_CHILD",
+        "guest::managed_agent::service::tests::the_agent_limits_services_and_refuses_bad_duplicate_and_missing_names",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    let long = "a".repeat(33);
+    for name in ["", "Bad", "under_score", long.as_str()] {
+        assert!(
+            matches!(
+                start(&mut services, &mut system, name, "true", &[]),
+                Err(ServiceError::Invalid)
+            ),
+            "{name:?}"
+        );
+    }
+    assert!(matches!(
+        services.stop("missing", 0, 1, Instant::now()),
+        Err(ServiceError::NotFound)
+    ));
+    for index in 0..SERVICE_MAX_SERVICES {
+        let name = format!("svc-{index}");
+        start(&mut services, &mut system, &name, "sleep 30", &[]).unwrap();
+    }
+    assert!(matches!(
+        start(&mut services, &mut system, "svc-8", "sleep 30", &[]),
+        Err(ServiceError::Limit)
+    ));
+    assert!(matches!(
+        start(&mut services, &mut system, "svc-0", "sleep 30", &[]),
+        Err(ServiceError::Exists)
+    ));
+    cleanup(&mut services, &mut system);
+    // An exited service can be started again under the same name.
+    start(&mut services, &mut system, "again", "exit 3", &[]).unwrap();
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        services
+            .list()
+            .iter()
+            .find(|entry| entry.name == "again")
+            .is_some_and(|entry| !is_running(entry.status))
+    });
+    assert!(start(&mut services, &mut system, "again", "sleep 30", &[]).is_ok());
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn a_service_cgroup_failure_is_reported_as_service_failed() {
+    if isolate_process_test(
+        "NVX_SERVICE_CGROUP_FAILURE_CHILD",
+        "guest::managed_agent::service::tests::a_service_cgroup_failure_is_reported_as_service_failed",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    system.service_cgroup_failure = Some(Errno::EIO);
+    let mut services = Services::new();
+    let error = start(&mut services, &mut system, "svc", "true", &[]).unwrap_err();
+    assert!(matches!(error, ServiceError::Failed(Errno::EIO)));
+    assert!(!services.has_running());
+    assert!(
+        String::from_utf8_lossy(&system.diagnostics)
+            .contains("NVX-MANAGED-ERROR: stage=service-cgroup")
+    );
+}

@@ -778,6 +778,9 @@ impl Config {
             network,
             filesystem: self.export.clone(),
             console: ConsoleAttachment::Disconnected,
+            management: false,
+            vsock: false,
+            socket_directory: None,
             boot: Some(Boot {
                 command_line,
                 memory_capacity_mib: None,

@@ -373,6 +373,8 @@ fn run() -> Result<(), AnyError> {
         outcome: report.clone(),
         endpoint: endpoint.clone(),
         console: Some(console_endpoint),
+        management: None,
+        vsock: None,
     };
     let reference = process.reference().clone();
     let console_output = console.clone();

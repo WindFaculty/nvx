@@ -71,6 +71,15 @@ fn the_block_geometry_ioctl_numbers_match_linux() {
 }
 
 #[test]
+fn the_ext4_resize_ioctl_number_matches_linux() {
+    // `EXT4_IOC_RESIZE_FS` in linux/fs.h: `_IOW('f', 16, __u64)`.
+    assert_eq!(
+        nix::request_code_write!(b'f', 16, size_of::<u64>()) as u32,
+        0x4008_6610
+    );
+}
+
+#[test]
 fn the_block_geometry_ioctls_fail_on_other_files() {
     let file = tempfile::tempfile().unwrap();
     assert_eq!(logical_block_size(file.as_fd()), Err(Errno::ENOTTY));

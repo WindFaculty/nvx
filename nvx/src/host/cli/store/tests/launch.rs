@@ -47,6 +47,9 @@ pub(super) fn prepared(
         network: None,
         filesystem: None,
         console,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             command_line: "nvx_entrypoint=/bin/sh".to_owned(),
             memory_capacity_mib: None,
@@ -71,6 +74,8 @@ fn saved(state: &StateDir, prepared: &Prepared, runtime: RuntimeIdentity) -> Sav
             boot: BootId::from_bytes([0xa5; 16]),
         },
         runtime,
+        management: prepared.outputs().management.clone(),
+        vsock: prepared.outputs().vsock.clone(),
     }
 }
 
@@ -80,6 +85,8 @@ fn assert_saved(actual: &SavedVm, expected: &SavedVm) {
     assert_eq!(actual.capability, expected.capability);
     assert_eq!(actual.process, expected.process);
     assert_eq!(actual.runtime, expected.runtime);
+    assert_eq!(actual.management, expected.management);
+    assert_eq!(actual.vsock, expected.vsock);
 }
 
 fn read_file(locked: &locked::LockedState, name: StateFile) -> crate::Result<bool> {

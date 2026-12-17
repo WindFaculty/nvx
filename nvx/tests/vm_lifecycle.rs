@@ -144,6 +144,9 @@ fn a_cold_vm_is_attached_from_saved_values_and_stopped() {
         network: None,
         filesystem: None,
         console: ConsoleAttachment::Disconnected,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             command_line: boot_command_line(IDENTITY, IDENTITY, false)
                 .expect("the guest agent takes the identity"),
@@ -177,6 +180,8 @@ fn a_cold_vm_is_attached_from_saved_values_and_stopped() {
         capability: *launched.capability.as_bytes(),
         process: launched.process.reference().clone(),
         runtime: runtime.identity.clone(),
+        management: launched.outputs.management.clone(),
+        vsock: launched.outputs.vsock.clone(),
     };
     let started = Started {
         process: saved.process.clone(),

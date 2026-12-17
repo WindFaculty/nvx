@@ -5,15 +5,18 @@ use std::time::{Duration, Instant};
 use crate::guest::init::{self, Stream};
 use crate::guest::sys::{self, Errno, c_string};
 use crate::protocol::{
-    APP_CANCEL, APP_CAPTURE, APP_EXIT, APP_STDERR, APP_STDOUT, APP_STOP, BUSY, CWD_FAILED,
-    GuestExecPayload, LAUNCH_FAILED, OUTER_DATA, v2::STDIN_WINDOW,
+    APP_CANCEL, APP_CAPTURE, APP_EXIT, APP_RESOURCES, APP_SERVICE, APP_STDERR, APP_STDOUT,
+    APP_STOP, BUSY, CWD_FAILED, GuestExecPayload, LAUNCH_FAILED, OUTER_DATA, SERVICE_RUNNING,
+    v2::STDIN_WINDOW,
 };
 
 use super::AgentConfig;
 use super::cgroup::ExecutionCgroup;
 use super::diagnostics::with_description;
 use super::launch;
+use super::resources;
 use super::seam::System;
+use super::service::{self, Services};
 use super::session::{DataFailureKind, Event as SessionEvent, ReceiveFailure, Request, Session};
 
 /// Maximum bytes read from one output descriptor at a time.
@@ -36,6 +39,7 @@ const ENVIRONMENT_DIAGNOSTIC: &[u8] = b"nvx-managed-agent: cannot configure work
 /// the send queue, which never waits for the console, and the agent reads no more output while
 /// the queue is full, so the workload waits on its pipes while the agent serves control requests.
 /// `STOP` cancels it, and once its `EXIT` reports that, `stop` holds the `STOP`'s request ID.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     system: &mut impl System,
     session: &mut Session,
@@ -43,6 +47,8 @@ pub(crate) fn run(
     request_id: u64,
     execution: &GuestExecPayload,
     stop: &mut Option<u64>,
+    boot_memory: &mut resources::BootMemory,
+    services: &mut Services,
 ) -> Result<(), Errno> {
     if let Err(failure) = validate_launch_environment(system, config, execution) {
         match failure {
@@ -57,7 +63,7 @@ pub(crate) fn run(
             }
         }
     }
-    session.collect(|_, _| {})?;
+    session.collect(|id, status| services.observe(id, status))?;
     let leaf = match system.prepare_cgroup(execution.limits) {
         Ok(leaf) => leaf,
         Err(error) => {
@@ -65,11 +71,11 @@ pub(crate) fn run(
             return session.send_error(request_id, 125, LAUNCH_FAILED);
         }
     };
-    let mut workload = match launch(system, session, config, execution, leaf.as_deref()) {
+    let mut workload = match launch(system, config, execution, leaf.as_deref()) {
         Ok(launched) => launched,
         Err(LaunchError::Start(failure)) => {
             session.retire(leaf)?;
-            settle_start(system, session, &failure)?;
+            settle_start(system, session, &failure, services)?;
             return session.send_error(request_id, 125, LAUNCH_FAILED);
         }
         Err(LaunchError::Other) => {
@@ -87,6 +93,7 @@ pub(crate) fn run(
             &workload,
             (!state.session_lost).then_some(&*session),
             !state.input.pending.is_empty(),
+            services,
         ) {
             Ok(ready) => ready,
             Err(Errno::EINTR) => false,
@@ -95,8 +102,18 @@ pub(crate) fn run(
                 false
             }
         };
+        services.advance(system, session, Instant::now())?;
         if session_ready {
-            match handle_control(system, session, request_id, &mut state.input, stop) {
+            match handle_control(
+                system,
+                session,
+                config,
+                request_id,
+                &mut state.input,
+                stop,
+                boot_memory,
+                services,
+            ) {
                 Ok(ExecControl::None) => {}
                 Ok(ExecControl::Cancel) if state.running(&workload) && !state.cancelled => {
                     state.cancelled = true;
@@ -119,7 +136,7 @@ pub(crate) fn run(
                         return Err(error);
                     }
                     if !state.status_lost
-                        && let Err(failure) = workload.wait(session)
+                        && let Err(failure) = workload.wait(session, services)
                     {
                         report_wait_failure(system, &failure);
                     }
@@ -139,8 +156,8 @@ pub(crate) fn run(
         } else {
             &mut buffer[..]
         };
-        state.forward(system, session, request_id, &mut workload, output)?;
-        workload.collect(session)?;
+        state.forward(system, session, request_id, &mut workload, output, services)?;
+        workload.collect(session, services)?;
         if state.running(&workload)
             && execution.timeout_ms != 0
             && started.elapsed() >= Duration::from_millis(u64::from(execution.timeout_ms))
@@ -167,13 +184,34 @@ pub(crate) fn run(
     }
     let outcome = if state.ending() {
         if !state.session_lost {
-            state.forward(system, session, request_id, &mut workload, &mut buffer)?;
+            state.forward(
+                system,
+                session,
+                request_id,
+                &mut workload,
+                &mut buffer,
+                services,
+            )?;
         }
-        state.forward(system, session, request_id, &mut workload, &mut [])?;
+        state.forward(
+            system,
+            session,
+            request_id,
+            &mut workload,
+            &mut [],
+            services,
+        )?;
         report_kill_failures(system, &mut workload);
         None
     } else {
-        state.finish(system, session, request_id, &mut workload, &mut buffer)?
+        state.finish(
+            system,
+            session,
+            request_id,
+            &mut workload,
+            &mut buffer,
+            services,
+        )?
     };
     session.stream(false);
     drop(workload);
@@ -348,14 +386,18 @@ impl Workload {
         }
     }
 
-    fn observe(&mut self, id: u32, status: std::process::ExitStatus) {
+    fn observe(&mut self, id: u32, status: std::process::ExitStatus) -> bool {
         match self {
             Self::Direct(workload) => workload.observe(id, status),
-        };
+        }
     }
 
-    fn collect(&mut self, session: &Session) -> Result<(), Errno> {
-        session.collect(|id, status| self.observe(id, status))
+    fn collect(&mut self, session: &Session, services: &mut Services) -> Result<(), Errno> {
+        session.collect(|id, status| {
+            if !self.observe(id, status) {
+                services.observe(id, status);
+            }
+        })
     }
 
     fn terminate(&mut self) {
@@ -376,16 +418,20 @@ impl Workload {
         }
     }
 
-    fn wait(&mut self, session: &Session) -> std::io::Result<std::process::ExitStatus> {
+    fn wait(
+        &mut self,
+        session: &Session,
+        services: &mut Services,
+    ) -> std::io::Result<std::process::ExitStatus> {
         loop {
-            self.collect(session)?;
+            self.collect(session, services)?;
             if let Some(status) = self.status() {
                 return Ok(status);
             }
             if let Some(Event::DirectKillFailed(error)) = self.next_event(&mut [])? {
                 return Err(error);
             }
-            match poll(self, None, false) {
+            match poll(self, None, false, services) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -420,13 +466,14 @@ fn settle_start(
     system: &mut impl System,
     session: &Session,
     failure: &init::StartFailure,
+    services: &mut Services,
 ) -> Result<(), Errno> {
     super::diagnostics::error(system, "exec-launch", sys::errno_of(&failure.error) as i32);
     if let Some(error) = failure.cleanup {
         super::diagnostics::error(system, "exec-kill", error as i32);
     }
     if let Some(process) = failure.process {
-        session.watch(process.raw().unsigned_abs());
+        let watched = process.raw().unsigned_abs();
         if session.retiring() {
             // The session keeps collecting these killed tasks while it serves control.
             return Ok(());
@@ -434,8 +481,11 @@ fn settle_start(
         loop {
             let mut settled = false;
             session.collect(|id, status| {
-                settled |= id == process.raw().unsigned_abs()
-                    && (status.code().is_some() || status.signal().is_some());
+                if id == watched {
+                    settled |= status.code().is_some() || status.signal().is_some();
+                } else {
+                    services.observe(id, status);
+                }
             })?;
             if settled {
                 break;
@@ -566,13 +616,16 @@ impl RunState {
         request_id: u64,
         workload: &mut Workload,
         buffer: &mut [u8],
+        services: &mut Services,
     ) -> Result<(), Errno> {
         // An execution of version 2, whose output has no cap, reads one chunk of it a turn, so
         // that its output cannot keep the agent from serving control requests or its timeout.
         let mut read = false;
         loop {
-            if let Some((id, status)) = session.take_status() {
-                workload.observe(id, status);
+            while let Some((id, status)) = session.take_status() {
+                if !workload.observe(id, status) {
+                    services.observe(id, status);
+                }
             }
             let chunk = if session.queue_full() || read {
                 &mut [][..]
@@ -632,13 +685,14 @@ impl RunState {
         request_id: u64,
         workload: &mut Workload,
         buffer: &mut [u8],
+        services: &mut Services,
     ) -> Result<Option<std::process::ExitStatus>, Errno> {
         loop {
-            self.forward(system, session, request_id, workload, buffer)?;
+            self.forward(system, session, request_id, workload, buffer, services)?;
             if self.outcome.is_some() || self.status_lost {
                 return Ok(self.outcome);
             }
-            match poll(workload, None, false) {
+            match poll(workload, None, false, services) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error),
             }
@@ -650,7 +704,12 @@ impl RunState {
 /// output while the session's send queue is full, its input, if `input`, writable, or the
 /// session's descriptor, if given, readable, or writable while it has queued bytes, and returns
 /// whether the session's descriptor polled readable.
-fn poll(workload: &Workload, session: Option<&Session>, input: bool) -> Result<bool, Errno> {
+fn poll(
+    workload: &Workload,
+    session: Option<&Session>,
+    input: bool,
+    services: &Services,
+) -> Result<bool, Errno> {
     let mut descriptors = Vec::new();
     if let Some(session) = session {
         let descriptor = session.descriptor().borrowed();
@@ -660,6 +719,7 @@ fn poll(workload: &Workload, session: Option<&Session>, input: bool) -> Result<b
     if !session.is_some_and(Session::queue_full) {
         descriptors.extend(workload.descriptors().into_iter().map(|fd| (fd, false)));
     }
+    descriptors.extend(services.descriptors().into_iter().map(|fd| (fd, false)));
     descriptors.extend(workload.input().filter(|_| input).map(|fd| (fd, true)));
     let ready = sys::ready(&descriptors, POLL_INTERVAL_MS)?;
     Ok(session.is_some() && ready[0])
@@ -696,7 +756,6 @@ impl From<Errno> for LaunchError {
 /// Starts a native direct workload.
 fn launch(
     system: &mut impl System,
-    session: &Session,
     config: &AgentConfig,
     execution: &GuestExecPayload,
     leaf: Option<&dyn ExecutionCgroup>,
@@ -708,13 +767,12 @@ fn launch(
         .map_err(|error| LaunchError::Start(error.into()))?;
     request.input = true;
     let workload = system.start_direct(request).map_err(LaunchError::Start)?;
-    session.watch(workload.id());
     Ok(Workload::Direct(workload))
 }
 
 /// Failure discovered before the fork boundary.
 #[derive(Debug)]
-enum EnvironmentFailure {
+pub(super) enum EnvironmentFailure {
     /// Failure whose exact stderr text belongs to the would-be child.
     Child(Errno, &'static [u8]),
     /// Parent-side launch validation failure.
@@ -723,7 +781,7 @@ enum EnvironmentFailure {
 
 /// Validates all environment mutations before allocating child resources: the workload's
 /// `HOME`, `USER`, `LOGNAME`, and `PWD`, and the request's entries.
-fn validate_launch_environment(
+pub(super) fn validate_launch_environment(
     system: &mut impl System,
     config: &AgentConfig,
     execution: &GuestExecPayload,
@@ -795,12 +853,16 @@ enum ExecControl {
 /// Processes one control-console record while a workload runs: the workload's standard input, of
 /// which bytes beyond the window or after its end end the session, and a `STOP`, which cancels
 /// the workload and sets `stop`.
+#[allow(clippy::too_many_arguments)]
 fn handle_control(
     system: &mut impl System,
     session: &mut Session,
+    config: &AgentConfig,
     exec_id: u64,
     input: &mut Input,
     stop: &mut Option<u64>,
+    boot_memory: &mut resources::BootMemory,
+    services: &mut Services,
 ) -> Result<ExecControl, Errno> {
     let payload = match session.next_event() {
         Ok(SessionEvent::Reset) => {
@@ -845,6 +907,10 @@ fn handle_control(
         );
     }
     if request.kind == APP_CAPTURE && session.has_capture() {
+        if services.has_running() {
+            session.send_error(request.request_id, Errno::EBUSY as i32, SERVICE_RUNNING)?;
+            return Ok(ExecControl::None);
+        }
         return session.queue_capture(request, true).map(|accepted| {
             if accepted {
                 ExecControl::Capture
@@ -852,6 +918,27 @@ fn handle_control(
                 ExecControl::None
             }
         });
+    }
+    if request.kind == APP_RESOURCES {
+        resources::serve(
+            system,
+            session,
+            boot_memory,
+            request.request_id,
+            request.payload,
+        )?;
+        return Ok(ExecControl::None);
+    }
+    if request.kind == APP_SERVICE {
+        service::serve(
+            system,
+            session,
+            config,
+            services,
+            request.request_id,
+            request.payload,
+        )?;
+        return Ok(ExecControl::None);
     }
     session.send_error(request.request_id, Errno::EBUSY as i32, BUSY)?;
     Ok(ExecControl::None)

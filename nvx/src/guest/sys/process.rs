@@ -369,7 +369,7 @@ pub(crate) fn kill_process_group(process: ProcessId) -> Result<(), Errno> {
 /// Sends the signal numbered `signal` to the process group led by `process`, by the group's ID.
 ///
 /// libc's `kill` is used because `nix`'s `Signal` cannot represent a real-time signal.
-fn signal_process_group(process: ProcessId, signal: nix::libc::c_int) -> Result<(), Errno> {
+pub(crate) fn signal_process_group(process: ProcessId, signal: i32) -> Result<(), Errno> {
     // SAFETY: `kill` reads only its integer arguments.
     Errno::result(unsafe { nix::libc::kill(-process.0.as_raw(), signal) }).map(drop)
 }
@@ -377,6 +377,14 @@ fn signal_process_group(process: ProcessId, signal: nix::libc::c_int) -> Result<
 /// Sends `SIGKILL` to `process` alone.
 pub(crate) fn kill_process(process: ProcessId) -> Result<(), Errno> {
     kill(process.0, Signal::SIGKILL)
+}
+
+/// Sends the signal numbered `signal` to `process` alone.
+///
+/// libc's `kill` is used because `nix`'s `Signal` cannot represent a real-time signal.
+pub(crate) fn signal_process(process: ProcessId, signal: i32) -> Result<(), Errno> {
+    // SAFETY: `kill` reads only its integer arguments.
+    Errno::result(unsafe { nix::libc::kill(process.0.as_raw(), signal) }).map(drop)
 }
 
 /// Returns whether the child to which `pidfd` refers is unreaped: whether it runs, or has ended

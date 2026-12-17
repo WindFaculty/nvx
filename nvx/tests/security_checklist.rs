@@ -150,6 +150,9 @@ fn cold() -> VmConfig {
         network: None,
         filesystem: None,
         console: ConsoleAttachment::Disconnected,
+        management: false,
+        vsock: false,
+        socket_directory: None,
         boot: Some(Boot {
             command_line: "quiet".to_owned(),
             memory_capacity_mib: None,

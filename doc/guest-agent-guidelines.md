@@ -341,7 +341,10 @@ enforces none of it.
 
 nvx-init has no workspace: it refuses a capture while an execution runs, or
 kills the process groups and sweeps when the host asks, as its capture
-request says. Without permission to kill, it refuses the request as `busy`
+request says. An agent that keeps background services likewise refuses a
+capture while any service runs, with a clear error category such as
+`service-running`, before it acknowledges the capture request. Without
+permission to kill, it refuses the request as `busy`
 while any process but PID 1 and its registered helpers runs; with it, it ends
 a running execution's process group, then sweeps, killing every process but
 PID 1 and its helpers again and again until none remains. The checks, the

@@ -587,6 +587,9 @@ impl Options {
             network,
             filesystem: export,
             console: ConsoleAttachment::Listener,
+            management: false,
+            vsock: false,
+            socket_directory: None,
             boot: Some(Boot {
                 command_line: boot_tokens.join(" "),
                 memory_capacity_mib: None,
