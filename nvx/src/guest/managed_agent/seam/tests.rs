@@ -5,6 +5,9 @@ pub(crate) use crate::guest::root::tests::attach_calls;
 /// One recorded `exec`: the path, the arguments, and the environment if it had one.
 pub(crate) type RecordedExec = (Vec<u8>, Vec<Vec<u8>>, Option<Vec<Vec<u8>>>);
 
+/// A callback run after a write, with the path and the bytes written.
+pub(crate) type AfterWrite = Box<dyn FnMut(&std::path::Path, &[u8]) + Send>;
+
 pub(crate) struct TestSystem {
     pub(crate) paths: Paths,
     /// The root operations' fake kernel, through which the host mapping table's mapper works in
@@ -23,16 +26,24 @@ pub(crate) struct TestSystem {
     pub(crate) write_failures: Vec<(std::path::PathBuf, Vec<u8>, Errno)>,
     /// Operations of the fake service cgroups, in order: `(service, operation)`.
     pub(crate) service_cgroup_events: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The fake service leaves whose `remove_if_empty` reports busy.
+    pub(crate) service_cgroup_busy:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The error that the next service cgroup preparation returns.
     pub(crate) service_cgroup_failure: Option<Errno>,
+    /// A callback that runs after each successful write, with the path and the bytes written.
+    pub(crate) after_write: Option<AfterWrite>,
 }
 
-/// A fake service cgroup that records its kernel operations and always retires as empty.
+/// A fake service cgroup that records its kernel operations and retires as empty unless the test
+/// marked its leaf busy.
 pub(crate) struct TestServiceCgroup {
-    /// The service name, without the `service-` prefix.
+    /// The service leaf suffix, without the `service-` prefix.
     name: String,
     /// The shared operation log of the test's system.
     events: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The leaves that the test's system reports busy.
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl ExecutionCgroup for TestServiceCgroup {
@@ -62,11 +73,12 @@ impl ExecutionCgroup for TestServiceCgroup {
     }
 
     fn remove_if_empty(&mut self) -> Result<bool, Errno> {
+        let busy = self.busy.lock().unwrap().contains(&self.name);
         self.events
             .lock()
             .unwrap()
             .push((self.name.clone(), "remove".to_owned()));
-        Ok(true)
+        Ok(!busy)
     }
 }
 
@@ -85,7 +97,11 @@ impl TestSystem {
             tty_drained: 0,
             write_failures: Vec::new(),
             service_cgroup_events: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            service_cgroup_busy: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             service_cgroup_failure: None,
+            after_write: None,
         }
     }
 
@@ -180,6 +196,7 @@ impl System for TestSystem {
         Ok(Box::new(TestServiceCgroup {
             name: name.to_owned(),
             events: std::sync::Arc::clone(&self.service_cgroup_events),
+            busy: std::sync::Arc::clone(&self.service_cgroup_busy),
         }))
     }
 
@@ -245,6 +262,9 @@ impl System for TestSystem {
             .map_err(|error| crate::guest::sys::errno_of(&error))?;
         if path.file_name().is_some_and(|name| name == "probe") {
             self.memory_probed(path, bytes)?;
+        }
+        if let Some(after) = &mut self.after_write {
+            after(path, bytes);
         }
         Ok(())
     }

@@ -599,6 +599,99 @@ fn a_running_workload_serves_service_requests_without_ending() -> TestResult {
     Ok(())
 }
 
+/// Fails a service's native start after the fork and leaves its child blocked, with `kill` denied
+/// on this thread so that the agent cannot end the child.
+fn start_with_failed_service_child(
+    mut request: crate::guest::init::ExecRequest,
+) -> Result<crate::guest::init::Exec, crate::guest::init::StartFailure> {
+    let marker = request
+        .environment
+        .iter()
+        .find_map(|entry| entry.as_bytes().strip_prefix(b"NVX_MARKER="))
+        .expect("the test's environment names the marker");
+    let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(marker));
+    request.cgroup = None;
+    request.isolate = false;
+    sys::tests::deny_system_call(nix::libc::SYS_pidfd_open);
+    sys::tests::deny_system_call(nix::libc::SYS_kill);
+    let failure = crate::guest::init::Exec::start_simulated(request, None)
+        .err()
+        .expect("pidfd_open must fail after the fork");
+    let process = failure
+        .process
+        .expect("the failed start must own its child");
+    assert_eq!(failure.error.raw_os_error(), Some(Errno::EPERM as i32));
+    assert_eq!(failure.cleanup, Some(Errno::EPERM));
+    std::fs::write(path, process.line()).unwrap();
+    Err(failure)
+}
+
+#[test]
+fn a_failed_service_start_does_not_block_on_an_uncollected_child() -> TestResult {
+    if super::super::tests::isolate_process_test(
+        "NVX_SERVICE_FAILED_START_TEST_CHILD",
+        "guest::managed_agent::dispatch::tests::a_failed_service_start_does_not_block_on_an_uncollected_child",
+    ) {
+        return Ok(());
+    }
+    let _process = super::super::tests::PROCESS_TEST_LOCK.lock()?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            sys::reset_child_signal();
+        }
+    }
+    let _reset = Reset;
+    sys::reset_child_signal();
+    let (temporary, mut system) = TestSystem::with_direct();
+    system.direct_starter = Some(start_with_failed_service_child);
+    let gate_path = temporary.path().join("gate");
+    let gate = Gate::new(gate_path.clone())?;
+    let marker = temporary.path().join("failed-service-child");
+    let env = [
+        ("GATE".to_owned(), utf8(&gate_path)?.to_owned()),
+        ("NVX_MARKER".to_owned(), utf8(&marker)?.to_owned()),
+    ];
+    let start =
+        crate::protocol::encode_service_start("svc", "read line < \"$GATE\" || true", None, &env)?;
+    let mut harness = Harness::with_system(system, 0);
+    harness
+        .host
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let replies = harness.request_all(43, APP_SERVICE, &start);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        (replies[0].kind, replies[0].request_id, replies[0].status),
+        (APP_ERROR, 43, Errno::EPERM as i32)
+    );
+    let process = sys::ProcessId::from_positive(std::fs::read_to_string(&marker)?.trim().parse()?)
+        .expect("the marker names this test's failed child");
+    assert!(process.is_unreaped()?, "the failed child ended early");
+    drop(gate);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sys::tests::has_exited(process)? {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the failed child did not exit"
+        );
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(harness.request(APP_PING, &[]).kind, APP_READY);
+    assert!(
+        !process.is_unreaped()?,
+        "the agent did not collect the failed service's child"
+    );
+    let system = harness.stop();
+    let diagnostics = String::from_utf8_lossy(&system.diagnostics);
+    for stage in ["service-launch", "service-kill", "service-wait"] {
+        assert!(
+            diagnostics.contains(&format!("stage={stage}")),
+            "{diagnostics}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_capture_is_refused_while_a_service_runs() -> TestResult {
     if super::super::tests::isolate_process_test(

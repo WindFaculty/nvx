@@ -6,7 +6,8 @@
 //! CPU count takes CPUs offline from the highest down, and raising it brings CPUs online from the
 //! lowest up, skipping the CPUs that already have the state that the request asks for. The
 //! online CPU count must be between 1 and the possible CPUs inclusive, where 0 reads the state
-//! without changing it. Memory totals come from `/proc/meminfo`.
+//! without changing it. Memory totals come from `/proc/meminfo`, read after the request's
+//! changes.
 //!
 //! A version 2 request can also add and online or offline and remove a range of the guest's
 //! memory blocks, whose size the kernel reports in sysfs. Adding a missing block writes its
@@ -161,8 +162,6 @@ fn apply(
     let online = read_cpu_list(system, &directory.join(ONLINE_CPUS))?;
     let online_reported =
         u32::try_from(online.len()).map_err(|_| ResourceError::Failed(Errno::EIO))?;
-    let meminfo = system.paths().proc_meminfo.clone();
-    let (mem_total_kib, mem_available_kib) = read_meminfo(system, &meminfo)?;
 
     let mut memory = None;
     if request.version == RESOURCES_VERSION_2 {
@@ -211,6 +210,9 @@ fn apply(
             None => {}
         }
     }
+
+    let meminfo = system.paths().proc_meminfo.clone();
+    let (mem_total_kib, mem_available_kib) = read_meminfo(system, &meminfo)?;
 
     let (memory_block_size, hotplugged_blocks_online) =
         if let Some((block_size, memory_directory, _, _)) = &memory {

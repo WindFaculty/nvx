@@ -9,7 +9,7 @@ use crate::protocol::exec::ResourceLimits;
 
 /// The guest agent runs one execution at a time and never reuses a live leaf.
 const LEAF: &str = "/sys/fs/cgroup/nvx-exec";
-/// The cgroup v2 mount root under which each service gets its `service-<name>` leaf.
+/// The cgroup v2 mount root under which each service gets its `service-<name>-<generation>` leaf.
 const SERVICE_ROOT: &str = "/sys/fs/cgroup";
 
 /// Kernel operations on the owned leaf, including its nonblocking retirement.
@@ -164,7 +164,7 @@ fn signal_members(directory: &Path, signal: i32) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Owns one service's `service-<name>` leaf until it is empty and removed.
+/// Owns one service's `service-<name>-<generation>` leaf until it is empty and removed.
 pub(super) struct ServiceCgroup {
     /// Directory of the leaf below `/sys/fs/cgroup`.
     path: PathBuf,
@@ -174,6 +174,9 @@ pub(super) struct ServiceCgroup {
 
 impl ServiceCgroup {
     /// Creates a fresh leaf for `name`, removing a stale empty leaf of the same name first.
+    ///
+    /// Callers name each leaf with a generation so that a retiring leaf of an earlier service with
+    /// the same service name never names the replacement's leaf.
     pub(super) fn prepare(name: &str) -> Result<Box<dyn ExecutionCgroup>, Errno> {
         sys::mount_cgroup2()?;
         let path = PathBuf::from(SERVICE_ROOT).join(format!("service-{name}"));
@@ -222,7 +225,7 @@ impl ExecutionCgroup for ServiceCgroup {
 
     fn remove_if_empty(&mut self) -> Result<bool, Errno> {
         match fs::remove_dir(&self.path).map_err(|error| sys::errno_of(&error)) {
-            Ok(()) => {
+            Ok(()) | Err(Errno::ENOENT) => {
                 self.removed = true;
                 Ok(true)
             }

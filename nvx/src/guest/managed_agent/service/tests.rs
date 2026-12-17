@@ -133,7 +133,8 @@ fn starting_a_service_lists_it_running() {
             .service_cgroup_events
             .lock()
             .unwrap()
-            .contains(&("svc".to_owned(), "prepare".to_owned()))
+            .iter()
+            .any(|(name, operation)| name.starts_with("svc-") && operation == "prepare")
     );
     cleanup(&mut services, &mut system);
     assert!(!services.has_running());
@@ -244,7 +245,9 @@ fn stop_sigterm_ends_the_wrapper_with_143_and_leaves_no_orphan() {
     );
     let events = system.service_cgroup_events.lock().unwrap().clone();
     assert!(
-        events.contains(&("svc".to_owned(), "signal:15".to_owned())),
+        events
+            .iter()
+            .any(|(name, operation)| name.starts_with("svc-") && operation == "signal:15"),
         "{events:?}"
     );
     let replies = services.take_stop_replies();
@@ -338,6 +341,164 @@ fn the_agent_limits_services_and_refuses_bad_duplicate_and_missing_names() {
     });
     assert!(start(&mut services, &mut system, "again", "sleep 30", &[]).is_ok());
     cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn restarting_a_service_leaves_the_busy_old_leaf_to_retire_alone() {
+    if isolate_process_test(
+        "NVX_SERVICE_RESTART_BUSY_CHILD",
+        "guest::managed_agent::service::tests::restarting_a_service_leaves_the_busy_old_leaf_to_retire_alone",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    let old_leaf = system.service_cgroup_events.lock().unwrap()[0].0.clone();
+    system
+        .service_cgroup_busy
+        .lock()
+        .unwrap()
+        .insert(old_leaf.clone());
+    assert!(matches!(
+        services.stop("svc", 5_000, 7, Instant::now()),
+        Ok(None)
+    ));
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        services
+            .entries
+            .iter()
+            .all(|service| !service.is_running() && service.exec.is_none())
+    });
+    services.retire_service_cgroups();
+    assert!(services.entries[0].cgroup.is_none());
+    assert_eq!(services.retiring.len(), 1);
+    // A new service of the same name gets its own leaf; retiring the old busy leaf must not kill
+    // it.
+    start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    services.retire_retiring();
+    assert!(services.entries[0].is_running());
+    assert!(services.entries[0].cgroup.is_some());
+    let events = system.service_cgroup_events.lock().unwrap().clone();
+    let leaves: Vec<_> = events
+        .iter()
+        .filter(|(_, operation)| operation == "prepare")
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(leaves.len(), 2);
+    assert_ne!(leaves[0], leaves[1]);
+    assert!(
+        !events
+            .iter()
+            .any(|(name, operation)| name == &leaves[1] && operation == "kill"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(name, operation)| name == &old_leaf && operation == "kill"),
+        "{events:?}"
+    );
+    system.service_cgroup_busy.lock().unwrap().clear();
+    services.retire_retiring();
+    assert!(services.retiring.is_empty());
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn replacing_an_exited_service_answers_its_pending_stop() {
+    if isolate_process_test(
+        "NVX_SERVICE_PENDING_STOP_CHILD",
+        "guest::managed_agent::service::tests::replacing_an_exited_service_answers_its_pending_stop",
+    ) {
+        return;
+    }
+    let mut system = test_system();
+    let mut services = Services::new();
+    start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    assert!(matches!(
+        services.stop("svc", 5_000, 7, Instant::now()),
+        Ok(None)
+    ));
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        services
+            .entries
+            .iter()
+            .all(|service| !service.is_running() && service.exec.is_none())
+    });
+    start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    let replies = services.take_stop_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 7);
+    assert_eq!(replies[0].1.name, "svc");
+    assert!(!is_running(replies[0].1.status));
+    assert!(services.entries[0].is_running());
+    cleanup(&mut services, &mut system);
+}
+
+/// A fake service cgroup whose removal returns the result of its function.
+struct FixedCgroup {
+    /// What `remove_if_empty` returns.
+    result: fn() -> Result<bool, Errno>,
+    /// Number of times `kill` ran.
+    kills: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ExecutionCgroup for FixedCgroup {
+    fn directory(&self) -> Result<crate::guest::sys::FileDescriptor, Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    fn oom_killed(&self) -> Result<bool, Errno> {
+        Ok(false)
+    }
+
+    fn kill(&self) -> Result<(), Errno> {
+        self.kills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn signal(&self, _signal: i32) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn remove_if_empty(&mut self) -> Result<bool, Errno> {
+        (self.result)()
+    }
+}
+
+fn fixed_cgroup(result: fn() -> Result<bool, Errno>) -> Box<dyn ExecutionCgroup> {
+    Box::new(FixedCgroup {
+        result,
+        kills: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    })
+}
+
+#[test]
+fn a_vanished_service_cgroup_is_dropped_from_retiring() {
+    let mut services = Services::new();
+    services.retiring.push(RetiringCgroup {
+        cgroup: fixed_cgroup(|| Err(Errno::ENOENT)),
+        failures: 0,
+    });
+    services.retire_retiring();
+    assert!(services.retiring.is_empty());
+    assert!(!services.has_active());
+}
+
+#[test]
+fn permanent_service_cgroup_errors_stop_retiring_after_a_limit() {
+    let mut services = Services::new();
+    services.retire_cgroup(fixed_cgroup(|| Err(Errno::EIO)));
+    assert_eq!(services.retiring.len(), 1);
+    for _ in 0..MAX_RETIRE_FAILURES {
+        services.retire_retiring();
+    }
+    assert!(services.retiring.is_empty());
+    assert!(!services.has_active());
 }
 
 #[test]

@@ -2,13 +2,13 @@
 //! single execution slot.
 //!
 //! Each service runs `/bin/sh -c COMMAND` with the workload's credentials, environment, root and
-//! namespace isolation, in its own `service-<name>` cgroup. Because the leader is PID 1 of a
-//! private PID namespace and the kernel ignores an unhandled `SIGTERM` for PID 1, a small wrapper
-//! shell carries the command and forwards termination signals to its process group, exiting with
-//! 143. It has no standard input, and its standard output and error append to a 1 MiB ring log.
-//! The agent manages at most eight services, reaps their leaders without restarting them, and
-//! stops one with `SIGTERM` to its cgroup and process group, then `SIGKILL` after a grace of 5
-//! seconds by default.
+//! namespace isolation, in its own `service-<name>-<generation>` cgroup. Because the leader is
+//! PID 1 of a private PID namespace and the kernel ignores an unhandled `SIGTERM` for PID 1, a
+//! small wrapper shell carries the command and forwards termination signals to its process group,
+//! exiting with 143. It has no standard input, and its standard output and error append to a 1 MiB
+//! ring log. The agent manages at most eight services, reaps their leaders without restarting
+//! them, and stops one with `SIGTERM` to its cgroup and process group, then `SIGKILL` after a
+//! grace of 5 seconds by default.
 //!
 //! `APP_SERVICE` requests are served while the agent is idle and while an execution runs. A
 //! capture request is refused with `service-running` while any service runs, and the agent kills
@@ -20,7 +20,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-use crate::guest::init::{Event as ExecEvent, Exec};
+use crate::guest::init::{Event as ExecEvent, Exec, StartFailure};
 use crate::guest::sys::{self, Errno};
 use crate::protocol::{
     APP_READY, GuestExecPayload, INVALID_REQUEST, SERVICE_DEFAULT_GRACE_MS, SERVICE_EXISTS,
@@ -34,7 +34,7 @@ use crate::protocol::{
 
 use super::AgentConfig;
 use super::cgroup::ExecutionCgroup;
-use super::exec::{self, EnvironmentFailure};
+use super::exec::{self, EnvironmentFailure, POLL_INTERVAL_MS};
 use super::launch;
 use super::seam::System;
 use super::session::Session;
@@ -45,6 +45,10 @@ const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_OUTPUT_CHUNKS: usize = 16;
 /// Time that shutdown waits for killed services to be collected.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+/// Time that a failed start waits for its killed child to be collected before returning.
+const FAILED_START_WAIT: Duration = Duration::from_secs(1);
+/// Errors other than busy that retiring a leaf tolerates before dropping it.
+const MAX_RETIRE_FAILURES: u32 = 3;
 /// The `/bin/sh -c` script that makes a service's PID 1 forward termination signals.
 ///
 /// PID 1 of a private PID namespace ignores an unhandled `SIGTERM`, so the wrapper traps
@@ -103,6 +107,14 @@ enum ServiceError {
     NotFound,
     /// Starting or supervising the service failed with this error number.
     Failed(Errno),
+    /// Starting the service failed with this error number, and may still own a child whose status
+    /// the caller must settle.
+    FailedStart {
+        /// The error number of the failed start.
+        error: Errno,
+        /// The failed start, which may still own a child.
+        failure: StartFailure,
+    },
 }
 
 /// One background service tracked by the agent.
@@ -138,12 +150,24 @@ impl Service {
     }
 }
 
+/// A killed cgroup that the kernel still reported busy when retirement attempted removal.
+struct RetiringCgroup {
+    /// The cgroup whose leaf still exists.
+    cgroup: Box<dyn ExecutionCgroup>,
+    /// Errors other than busy seen while removing the leaf, bounding permanent failures.
+    failures: u32,
+}
+
 /// The guest agent's background services.
 pub(crate) struct Services {
     /// Managed services, in insertion order.
     entries: Vec<Service>,
     /// Killed cgroups that the kernel still reported busy when retirement attempted removal.
-    retiring: Vec<Box<dyn ExecutionCgroup>>,
+    retiring: Vec<RetiringCgroup>,
+    /// Stop replies of entries removed while their stops still waited, in order.
+    detached_stops: Vec<(u64, ServiceEntry)>,
+    /// Generation of the next service leaf, keeping leaves of replaced services distinct.
+    next_generation: u64,
 }
 
 impl Services {
@@ -152,6 +176,8 @@ impl Services {
         Self {
             entries: Vec::new(),
             retiring: Vec::new(),
+            detached_stops: Vec::new(),
+            next_generation: 0,
         }
     }
 
@@ -165,6 +191,7 @@ impl Services {
     pub(crate) fn has_active(&self) -> bool {
         self.has_running()
             || !self.retiring.is_empty()
+            || !self.detached_stops.is_empty()
             || self.entries.iter().any(|service| {
                 service.exec.is_some()
                     || service.cgroup.is_some()
@@ -259,7 +286,9 @@ impl Services {
             super::diagnostics::error(system, "service-launch", error as i32);
             return Err(ServiceError::Failed(error));
         }
-        let cgroup = match system.prepare_service_cgroup(name) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let leaf = format!("{name}-{}", self.next_generation);
+        let cgroup = match system.prepare_service_cgroup(&leaf) {
             Ok(cgroup) => cgroup,
             Err(error) => {
                 super::diagnostics::error(system, "service-cgroup", error as i32);
@@ -295,10 +324,9 @@ impl Services {
                 }
                 if let Some(process) = failure.process {
                     let _ = sys::kill_process(process);
-                    let _ = sys::wait(process);
                 }
                 self.retire_cgroup(cgroup);
-                return Err(ServiceError::Failed(error));
+                return Err(ServiceError::FailedStart { error, failure });
             }
         };
         let started_at_ms = sys::monotonic_ms().unwrap_or(0);
@@ -518,27 +546,43 @@ impl Services {
     /// Attempts to remove `cgroup`, killing it first if needed, and retains it for a later retry
     /// if it is still busy.
     fn retire_cgroup(&mut self, mut cgroup: Box<dyn ExecutionCgroup>) {
-        if matches!(cgroup.remove_if_empty(), Ok(true)) {
-            return;
+        match cgroup.remove_if_empty() {
+            Ok(true) | Err(Errno::ENOENT) => return,
+            _ => {}
         }
         let _ = cgroup.kill();
-        if matches!(cgroup.remove_if_empty(), Ok(true)) {
-            return;
+        match cgroup.remove_if_empty() {
+            Ok(true) | Err(Errno::ENOENT) => return,
+            _ => {}
         }
-        self.retiring.push(cgroup);
+        self.retiring.push(RetiringCgroup {
+            cgroup,
+            failures: 0,
+        });
     }
 
     /// Retries removal of cgroups left busy by an earlier turn.
     fn retire_retiring(&mut self) {
         let mut index = 0;
         while index < self.retiring.len() {
-            let removed = match self.retiring[index].remove_if_empty() {
-                Ok(true) => true,
+            let entry = &mut self.retiring[index];
+            let removed = match entry.cgroup.remove_if_empty() {
+                Ok(true) | Err(Errno::ENOENT) => true,
                 Ok(false) => {
-                    let _ = self.retiring[index].kill();
-                    matches!(self.retiring[index].remove_if_empty(), Ok(true))
+                    let _ = entry.cgroup.kill();
+                    match entry.cgroup.remove_if_empty() {
+                        Ok(true) | Err(Errno::ENOENT) => true,
+                        Ok(false) => false,
+                        Err(_) => {
+                            entry.failures = entry.failures.saturating_add(1);
+                            entry.failures >= MAX_RETIRE_FAILURES
+                        }
+                    }
                 }
-                Err(_) => false,
+                Err(_) => {
+                    entry.failures = entry.failures.saturating_add(1);
+                    entry.failures >= MAX_RETIRE_FAILURES
+                }
             };
             if removed {
                 self.retiring.remove(index);
@@ -548,16 +592,67 @@ impl Services {
         }
     }
 
-    /// Detaches the cgroup of a replaced or evicted service.
-    fn retire_entry(&mut self, service: Service) {
-        if let Some(cgroup) = service.cgroup {
+    /// Detaches the cgroup of a replaced or evicted service and keeps any stop replies it still
+    /// owes with its final state.
+    fn retire_entry(&mut self, mut service: Service) {
+        if !service.pending_stops.is_empty() {
+            let entry = service.entry();
+            for request_id in service.pending_stops.drain(..) {
+                self.detached_stops.push((request_id, entry.clone()));
+            }
+        }
+        if let Some(cgroup) = service.cgroup.take() {
             self.retire_cgroup(cgroup);
         }
     }
 
+    /// Collects a failed service start's child without blocking indefinitely, polling the session's
+    /// collector as the execution's failed-start settlement does.
+    fn settle_failed_start(
+        &mut self,
+        system: &mut impl System,
+        session: &Session,
+        failure: &StartFailure,
+    ) -> Result<(), Errno> {
+        let Some(process) = failure.process else {
+            return Ok(());
+        };
+        if session.retiring() {
+            return Ok(());
+        }
+        let watched = process.raw().unsigned_abs();
+        let deadline = Instant::now() + FAILED_START_WAIT;
+        loop {
+            let mut settled = false;
+            session.collect(|id, status| {
+                if id == watched {
+                    settled |= status.code().is_some() || status.signal().is_some();
+                } else {
+                    self.observe(id, status);
+                }
+            })?;
+            if settled {
+                break;
+            }
+            if !failure.is_pending()? {
+                super::diagnostics::error(system, "service-wait", Errno::ECHILD as i32);
+                break;
+            }
+            if Instant::now() >= deadline {
+                super::diagnostics::error(system, "service-wait", Errno::ETIMEDOUT as i32);
+                break;
+            }
+            match sys::readable_or_hung_up(&[], POLL_INTERVAL_MS) {
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Takes every deferred stop reply whose service has exited and released its cgroup.
     fn take_stop_replies(&mut self) -> Vec<(u64, ServiceEntry)> {
-        let mut replies = Vec::new();
+        let mut replies = std::mem::take(&mut self.detached_stops);
         for service in &mut self.entries {
             if !service.is_running()
                 && service.exec.is_none()
@@ -639,6 +734,7 @@ impl Services {
             }
             let _ = sys::readable_or_hung_up(&[], 5);
         }
+        self.detached_stops.clear();
         for service in &mut self.entries {
             service.pending_stops.clear();
             service.exec = None;
@@ -676,6 +772,10 @@ pub(crate) fn serve(
                     encode_service_reply(SERVICE_OP_START, &ServiceReplyPayload::State(entry))
                         .map_err(|_| Errno::EIO)?;
                 session.send_app(APP_READY, request_id, 0, &reply)
+            }
+            Err(ServiceError::FailedStart { error, failure }) => {
+                services.settle_failed_start(system, &*session, &failure)?;
+                send_service_error(session, request_id, ServiceError::Failed(error))
             }
             Err(error) => send_service_error(session, request_id, error),
         },
@@ -751,7 +851,9 @@ fn send_service_error(
         ServiceError::Exists => (Errno::EEXIST as i32, SERVICE_EXISTS),
         ServiceError::Limit => (Errno::ENOSPC as i32, SERVICE_LIMIT),
         ServiceError::NotFound => (Errno::ENOENT as i32, SERVICE_NOT_FOUND),
-        ServiceError::Failed(error) => (error as i32, SERVICE_FAILED),
+        ServiceError::Failed(error) | ServiceError::FailedStart { error, .. } => {
+            (error as i32, SERVICE_FAILED)
+        }
     };
     session.send_error(request_id, status, category)
 }

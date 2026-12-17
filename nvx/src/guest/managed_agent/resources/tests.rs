@@ -151,6 +151,31 @@ fn cpu_lists_and_meminfo_parse_their_kernel_text() {
 }
 
 #[test]
+fn the_reply_reports_memory_read_after_the_request_changes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut system = fixture(
+        temporary.path(),
+        "0-3",
+        "0-3",
+        &[(1, "1"), (2, "1"), (3, "1")],
+    );
+    let meminfo = temporary.path().join("proc/meminfo");
+    let updated = meminfo.clone();
+    system.after_write = Some(Box::new(move |path, _| {
+        if path.ends_with("cpu1/online") {
+            fs::write(
+                &updated,
+                b"MemTotal:       262144 kB\nMemAvailable:   131072 kB\n",
+            )
+            .unwrap();
+        }
+    }));
+    let reply = apply_version_one(&mut system, 1).unwrap();
+    assert_eq!(reply.mem_total_kib, 262_144);
+    assert_eq!(reply.mem_available_kib, 131_072);
+}
+
+#[test]
 fn a_read_only_request_reports_the_online_and_possible_cpus_and_memory() {
     let temporary = tempfile::tempdir().unwrap();
     let mut system = fixture(temporary.path(), "0-7", "0-2", &[(1, "1"), (2, "1")]);

@@ -22,7 +22,7 @@ use super::session::{DataFailureKind, Event as SessionEvent, ReceiveFailure, Req
 /// Maximum bytes read from one output descriptor at a time.
 const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 /// Readiness-poll interval, in milliseconds.
-const POLL_INTERVAL_MS: u16 = 25;
+pub(super) const POLL_INTERVAL_MS: u16 = 25;
 /// The diagnostic that starts the message of a refused workload environment.
 const ENVIRONMENT_DIAGNOSTIC: &[u8] = b"nvx-managed-agent: cannot configure workload environment: ";
 

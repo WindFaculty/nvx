@@ -86,7 +86,8 @@ pub(crate) trait System {
         Leaf::prepare(limits)
     }
 
-    /// Creates the dedicated `service-<name>` cgroup leaf for a background service.
+    /// Creates the dedicated `service-<name>` cgroup leaf for a background service, where `name`
+    /// is the service's unique leaf suffix, including its generation.
     fn prepare_service_cgroup(&mut self, name: &str) -> Result<Box<dyn ExecutionCgroup>, Errno> {
         ServiceCgroup::prepare(name)
     }
