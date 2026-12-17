@@ -684,6 +684,22 @@ pub(crate) const SERVICE_OP_LIST: u16 = 3;
 ))]
 pub(crate) const SERVICE_OP_LOG: u16 = 4;
 
+/// Bit 0 of the optional start flags: the service shares the guest's PID, UTS and mount
+/// namespaces instead of running in private ones.
+#[cfg(any(
+    feature = "agent",
+    test,
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+pub(crate) const SERVICE_FLAG_SHARED_NAMESPACES: u16 = 1 << 0;
+
+/// Every bit that a service start request's flags may set.
+#[cfg(any(
+    test,
+    all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+))]
+const SERVICE_FLAGS_KNOWN: u16 = SERVICE_FLAG_SHARED_NAMESPACES;
+
 /// Most services that the guest agent manages at one time.
 #[cfg(any(
     feature = "agent",
@@ -823,6 +839,8 @@ pub(crate) enum ServiceRequestPayload {
         cwd: Option<String>,
         /// Extra environment entries layered over the agent's defaults.
         env: Vec<(String, String)>,
+        /// Whether the service shares the guest's PID, UTS and mount namespaces.
+        shared_namespaces: bool,
     },
     /// Stop a service.
     Stop {
@@ -865,13 +883,16 @@ pub(crate) enum ServiceReplyPayload {
     },
 }
 
-/// Encodes a service start request.
+/// Encodes a service start request. A start that asks for shared namespaces appends a `u16` flags
+/// field after its environment entries; an isolated start appends nothing, so its payload is the
+/// earlier encoding byte for byte.
 #[cfg(feature = "agent")]
 pub(crate) fn encode_service_start(
     name: &str,
     command: &str,
     cwd: Option<&str>,
     env: &[(String, String)],
+    shared_namespaces: bool,
 ) -> Result<Vec<u8>, ProtocolError> {
     check_service_start(name, command, cwd, env)?;
     let env_len =
@@ -906,6 +927,9 @@ pub(crate) fn encode_service_start(
             SERVICE_MAX_ENV_VALUE_BYTES,
             "service environment value",
         )?;
+    }
+    if shared_namespaces {
+        push_service_u16(&mut payload, SERVICE_FLAG_SHARED_NAMESPACES);
     }
     check_service_payload(&payload)?;
     Ok(payload)
@@ -1002,12 +1026,24 @@ pub(crate) fn decode_service_request(
                     input.string(SERVICE_MAX_ENV_VALUE_BYTES, "service environment value")?;
                 env.push((key, value));
             }
+            let shared_namespaces = match input.remaining() {
+                0 => false,
+                2 => {
+                    let flags = input.u16()?;
+                    if flags & !SERVICE_FLAGS_KNOWN != 0 {
+                        return Err(violation("the service start request has unknown flags"));
+                    }
+                    flags & SERVICE_FLAG_SHARED_NAMESPACES != 0
+                }
+                _ => return Err(violation("the service payload has trailing bytes")),
+            };
             input.finished()?;
             ServiceRequestPayload::Start {
                 name,
                 command,
                 cwd,
                 env,
+                shared_namespaces,
             }
         }
         SERVICE_OP_STOP => {
@@ -1430,6 +1466,15 @@ impl<'a> ServiceInput<'a> {
                 },
             })
         }
+    }
+
+    /// Returns the number of bytes that remain unread.
+    #[cfg(any(
+        test,
+        all(feature = "guest", target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
     }
 
     /// Takes the remaining bytes.

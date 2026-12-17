@@ -548,7 +548,7 @@ fn a_running_workload_serves_service_requests_without_ending() -> TestResult {
         APP_EXEC,
         &workload_payload(&["/bin/sh", "-c", "exec sleep 30"], None)?,
     );
-    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[])?;
+    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[], false)?;
     let replies = harness.request_all(43, APP_SERVICE, &start);
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(
@@ -652,8 +652,13 @@ fn a_failed_service_start_does_not_block_on_an_uncollected_child() -> TestResult
         ("GATE".to_owned(), utf8(&gate_path)?.to_owned()),
         ("NVX_MARKER".to_owned(), utf8(&marker)?.to_owned()),
     ];
-    let start =
-        crate::protocol::encode_service_start("svc", "read line < \"$GATE\" || true", None, &env)?;
+    let start = crate::protocol::encode_service_start(
+        "svc",
+        "read line < \"$GATE\" || true",
+        None,
+        &env,
+        false,
+    )?;
     let mut harness = Harness::with_system(system, 0);
     harness
         .host
@@ -712,7 +717,7 @@ fn a_capture_is_refused_while_a_service_runs() -> TestResult {
         Some(crate::guest::init::Capture::fixture(false)),
     );
     harness.reset(1, 7);
-    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[])?;
+    let start = crate::protocol::encode_service_start("svc", "sleep 30", None, &[], false)?;
     let replies = harness.request_all(43, APP_SERVICE, &start);
     assert_eq!(
         (replies[0].kind, replies[0].request_id, replies[0].status),

@@ -215,7 +215,7 @@ fn control_session_broker_and_real_agent_loop_back() {
             deadline(),
         )
         .unwrap();
-    let start = encode_service_start("svc", "sleep 30", None, &[]).unwrap();
+    let start = encode_service_start("svc", "sleep 30", None, &[], false).unwrap();
     session
         .request_service(SERVICE_OP_START, &start, None, deadline())
         .unwrap();

@@ -1,14 +1,19 @@
 //! Background services that the guest agent launches through the workload path, outside the
 //! single execution slot.
 //!
-//! Each service runs `/bin/sh -c COMMAND` with the workload's credentials, environment, root and
-//! namespace isolation, in its own `service-<name>-<generation>` cgroup. Because the leader is
-//! PID 1 of a private PID namespace and the kernel ignores an unhandled `SIGTERM` for PID 1, a
-//! small wrapper shell carries the command and forwards termination signals to its process group,
-//! exiting with 143. It has no standard input, and its standard output and error append to a 1 MiB
-//! ring log. The agent manages at most eight services, reaps their leaders without restarting
-//! them, and stops one with `SIGTERM` to its cgroup and process group, then `SIGKILL` after a
-//! grace of 5 seconds by default.
+//! Each service runs `/bin/sh -c COMMAND` with the workload's credentials, environment, root and,
+//! unless it shares the guest's namespaces, private PID, UTS and mount namespaces, in its own
+//! `service-<name>-<generation>` cgroup. Because an isolated leader is PID 1 of a private PID
+//! namespace and the kernel ignores an unhandled `SIGTERM` for PID 1, a small wrapper shell
+//! carries the command and forwards termination signals to its process group, exiting with 143.
+//! The plain-process core makes the leader a process group leader in both modes, so the wrapper's
+//! `kill -TERM 0` reaches only the service's process group, never an execution or the agent; a
+//! descendant that leaves the group remains in the service's cgroup. A shared service runs in the
+//! guest's own namespaces, so its processes see the guest's `/proc` and mount tree. The wrapper has
+//! no standard input, and its standard output and error append to a 1 MiB ring log. The agent
+//! manages at most eight services, reaps their leaders without restarting them, and stops one with
+//! `SIGTERM` to its cgroup and process group, then `SIGKILL` after a grace of 5 seconds by default;
+//! retiring its cgroup kills any remaining descendant.
 //!
 //! `APP_SERVICE` requests are served while the agent is idle and while an execution runs. A
 //! capture request is refused with `service-running` while any service runs, and the agent kills
@@ -49,14 +54,17 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 const FAILED_START_WAIT: Duration = Duration::from_secs(1);
 /// Errors other than busy that retiring a leaf tolerates before dropping it.
 const MAX_RETIRE_FAILURES: u32 = 3;
-/// The `/bin/sh -c` script that makes a service's PID 1 forward termination signals.
+/// The `/bin/sh -c` script that makes a service forward termination signals.
 ///
 /// PID 1 of a private PID namespace ignores an unhandled `SIGTERM`, so the wrapper traps
 /// termination signals, signals its process group and exits with 143. The command reaches the
 /// inner shell as `$1`, so it needs no quoting, and `wait` returns the command's own exit status
 /// for a normal exit. The trap first ignores the signals it forwards: `kill -TERM 0` also reaches
 /// the wrapper, and dash would otherwise run the trap again inside itself until its stack
-/// overflows (the service then ends with `SIGSEGV`).
+/// overflows (the service then ends with `SIGSEGV`). The leader always leads its own process
+/// group, even in a shared-namespace service, so `0` names only the service's group: an
+/// execution, the agent and other services are never signalled, and descendants that leave the
+/// group are ended through the service's cgroup.
 const SERVICE_WRAPPER: &str = "trap 'trap \"\" TERM INT HUP; kill -TERM 0 2>/dev/null; exit 143' TERM INT HUP; /bin/sh -c \"$1\" & wait $!";
 
 /// The ring log of one service's standard output and error, capped at 1 MiB.
@@ -231,6 +239,7 @@ impl Services {
     }
 
     /// Starts a service from the decoded request fields.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         system: &mut impl System,
@@ -239,6 +248,7 @@ impl Services {
         command: &str,
         cwd: Option<&str>,
         env: &[(String, String)],
+        shared_namespaces: bool,
     ) -> Result<ServiceEntry, ServiceError> {
         self.validate_start(name, command, cwd, env)?;
         if let Some(index) = self.entries.iter().position(|service| service.name == name) {
@@ -276,7 +286,7 @@ impl Services {
             cwd: cwd.map(|cwd| cwd.as_bytes().to_vec()),
             environment: (!entries.is_empty()).then_some(entries),
             inherit_default_env: true,
-            isolate: true,
+            isolate: !shared_namespaces,
             limits: Default::default(),
         };
         if let Err(failure) = exec::validate_launch_environment(system, config, &execution) {
@@ -312,7 +322,7 @@ impl Services {
             }
         };
         request.input = false;
-        request.isolate = true;
+        request.isolate = !shared_namespaces;
         request.cgroup = Some(directory);
         let exec = match system.start_direct(request) {
             Ok(exec) => exec,
@@ -766,7 +776,16 @@ pub(crate) fn serve(
             command,
             cwd,
             env,
-        } => match services.start(system, config, &name, &command, cwd.as_deref(), &env) {
+            shared_namespaces,
+        } => match services.start(
+            system,
+            config,
+            &name,
+            &command,
+            cwd.as_deref(),
+            &env,
+            shared_namespaces,
+        ) {
             Ok(entry) => {
                 let reply =
                     encode_service_reply(SERVICE_OP_START, &ServiceReplyPayload::State(entry))

@@ -135,7 +135,8 @@ fn an_agent_starts_and_stops_bringing_up_services_through_the_guest_agent() {
     let mut agent = Agent::from_session(session);
     let spec = ServiceSpec::new("svc", "sleep 30")
         .with_cwd("/tmp")
-        .with_env("A", "b=c");
+        .with_env("A", "b=c")
+        .with_shared_namespaces();
     let state = agent.start_service(&spec, deadline()).unwrap();
     assert_eq!(
         state,
@@ -157,6 +158,7 @@ fn an_agent_starts_and_stops_bringing_up_services_through_the_guest_agent() {
             command: "sleep 30".to_owned(),
             cwd: Some("/tmp".to_owned()),
             env: vec![("A".to_owned(), "b=c".to_owned())],
+            shared_namespaces: true,
         }
     );
     drop(requests);

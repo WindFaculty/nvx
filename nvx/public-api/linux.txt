@@ -648,10 +648,12 @@ field nvx::host::agent::ServiceSpec::command
 field nvx::host::agent::ServiceSpec::cwd
 field nvx::host::agent::ServiceSpec::env
 field nvx::host::agent::ServiceSpec::name
+field nvx::host::agent::ServiceSpec::shared_namespaces
 method nvx::host::agent::ServiceSpec::new
 method nvx::host::agent::ServiceSpec::with_cwd
 method nvx::host::agent::ServiceSpec::with_env
 method nvx::host::agent::ServiceSpec::with_envs
+method nvx::host::agent::ServiceSpec::with_shared_namespaces
 struct nvx::host::agent::ServiceState
 field nvx::host::agent::ServiceState::exit_code
 field nvx::host::agent::ServiceState::name

@@ -422,7 +422,7 @@ fn service_payloads_round_trip_their_versioned_operations() {
         ("LANG".to_owned(), "C".to_owned()),
         ("EMPTY".to_owned(), String::new()),
     ];
-    let start = app::encode_service_start("x11", "exec xvfb", Some("/tmp"), &env).unwrap();
+    let start = app::encode_service_start("x11", "exec xvfb", Some("/tmp"), &env, false).unwrap();
     let expected_start = [
         &1u16.to_le_bytes()[..],
         &1u16.to_le_bytes(),
@@ -450,9 +450,10 @@ fn service_payloads_round_trip_their_versioned_operations() {
             command: "exec xvfb".to_owned(),
             cwd: Some("/tmp".to_owned()),
             env: env.clone(),
+            shared_namespaces: false,
         }
     );
-    let without_cwd = app::encode_service_start("svc", "true", None, &[]).unwrap();
+    let without_cwd = app::encode_service_start("svc", "true", None, &[], false).unwrap();
     assert_eq!(
         app::decode_service_request(&without_cwd).unwrap(),
         app::ServiceRequestPayload::Start {
@@ -460,6 +461,7 @@ fn service_payloads_round_trip_their_versioned_operations() {
             command: "true".to_owned(),
             cwd: None,
             env: Vec::new(),
+            shared_namespaces: false,
         }
     );
 
@@ -617,12 +619,69 @@ fn service_payloads_round_trip_their_versioned_operations() {
     );
 }
 
+/// A service start carries an optional `u16` flags field after its environment: absent or zero
+/// means private namespaces, bit 0 means shared namespaces, and unknown bits and other trailing
+/// bytes are refused.
+#[cfg(all(feature = "agent", feature = "testing"))]
+#[test]
+fn service_start_flags_are_optional_and_checked() {
+    let plain = app::encode_service_start("svc", "true", None, &[], false).unwrap();
+    let shared = app::encode_service_start("svc", "true", None, &[], true).unwrap();
+    assert_eq!(&shared[..plain.len()], plain.as_slice());
+    assert_eq!(&shared[plain.len()..], &[1, 0]);
+    assert_eq!(
+        app::decode_service_request(&plain).unwrap(),
+        app::ServiceRequestPayload::Start {
+            name: "svc".to_owned(),
+            command: "true".to_owned(),
+            cwd: None,
+            env: Vec::new(),
+            shared_namespaces: false,
+        }
+    );
+    assert_eq!(
+        app::decode_service_request(&shared).unwrap(),
+        app::ServiceRequestPayload::Start {
+            name: "svc".to_owned(),
+            command: "true".to_owned(),
+            cwd: None,
+            env: Vec::new(),
+            shared_namespaces: true,
+        }
+    );
+    let mut zero_flags = plain.clone();
+    zero_flags.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(
+        app::decode_service_request(&zero_flags).unwrap(),
+        app::ServiceRequestPayload::Start {
+            name: "svc".to_owned(),
+            command: "true".to_owned(),
+            cwd: None,
+            env: Vec::new(),
+            shared_namespaces: false,
+        }
+    );
+    for flags in [2u16, 3, 0x8000, u16::MAX] {
+        let mut changed = plain.clone();
+        changed.extend_from_slice(&flags.to_le_bytes());
+        assert!(app::decode_service_request(&changed).is_err(), "{flags:#x}");
+    }
+    for extra in [vec![0u8], vec![0u8, 0, 0], vec![0u8, 0, 0, 0]] {
+        let mut changed = shared.clone();
+        changed.extend_from_slice(&extra);
+        assert!(app::decode_service_request(&changed).is_err(), "{extra:?}");
+    }
+    let mut truncated = shared.clone();
+    truncated.pop();
+    assert!(app::decode_service_request(&truncated).is_err());
+}
+
 /// Service payloads refuse malformed lengths, names, fields, operations, and states without
 /// panicking.
 #[cfg(all(feature = "agent", feature = "testing"))]
 #[test]
 fn service_payloads_refuse_malformed_fields() {
-    let valid_start = app::encode_service_start("svc", "true", Some("/tmp"), &[]).unwrap();
+    let valid_start = app::encode_service_start("svc", "true", Some("/tmp"), &[], false).unwrap();
     for length in 0..valid_start.len() {
         assert!(
             app::decode_service_request(&valid_start[..length]).is_err(),
@@ -644,22 +703,28 @@ fn service_payloads_refuse_malformed_fields() {
     }
     for name in ["", "UPPER", "under_score", "slash/name", &"a".repeat(33)] {
         assert!(
-            app::encode_service_start(name, "true", None, &[]).is_err(),
+            app::encode_service_start(name, "true", None, &[], false).is_err(),
             "{name:?}"
         );
     }
-    assert!(app::encode_service_start("svc", "", None, &[]).is_err());
-    assert!(app::encode_service_start("svc", "a\0b", None, &[]).is_err());
-    assert!(app::encode_service_start("svc", &"x".repeat(4097), None, &[]).is_err());
-    assert!(app::encode_service_start("svc", "true", Some("tmp"), &[]).is_err());
+    assert!(app::encode_service_start("svc", "", None, &[], false).is_err());
+    assert!(app::encode_service_start("svc", "a\0b", None, &[], false).is_err());
+    assert!(app::encode_service_start("svc", &"x".repeat(4097), None, &[], false).is_err());
+    assert!(app::encode_service_start("svc", "true", Some("tmp"), &[], false).is_err());
     assert!(
-        app::encode_service_start("svc", "true", Some(&format!("/{}", "x".repeat(4096))), &[])
-            .is_err()
+        app::encode_service_start(
+            "svc",
+            "true",
+            Some(&format!("/{}", "x".repeat(4096))),
+            &[],
+            false
+        )
+        .is_err()
     );
     let too_many: Vec<_> = (0..65)
         .map(|index| (format!("V{index}"), String::new()))
         .collect();
-    assert!(app::encode_service_start("svc", "true", None, &too_many).is_err());
+    assert!(app::encode_service_start("svc", "true", None, &too_many, false).is_err());
     for env in [
         vec![(String::new(), "1".to_owned())],
         vec![("A=B".to_owned(), "1".to_owned())],
@@ -670,7 +735,7 @@ fn service_payloads_refuse_malformed_fields() {
         ],
     ] {
         assert!(
-            app::encode_service_start("svc", "true", None, &env).is_err(),
+            app::encode_service_start("svc", "true", None, &env, false).is_err(),
             "{env:?}"
         );
     }
@@ -688,14 +753,20 @@ fn service_payloads_refuse_malformed_fields() {
             ("A".to_owned(), "1".to_owned()),
             ("B".to_owned(), "2".to_owned()),
         ],
+        false,
     )
     .unwrap();
     let second_key = duplicate_env.len() - (4 + 4 + 1 + 4 + 1);
     duplicate_env[second_key + 4] = b'A';
     assert!(app::decode_service_request(&duplicate_env).is_err());
-    let mut bad_key =
-        app::encode_service_start("svc", "true", None, &[("A".to_owned(), "1".to_owned())])
-            .unwrap();
+    let mut bad_key = app::encode_service_start(
+        "svc",
+        "true",
+        None,
+        &[("A".to_owned(), "1".to_owned())],
+        false,
+    )
+    .unwrap();
     let key_at = bad_key.len() - (4 + 1 + 4 + 1);
     bad_key[key_at + 4] = b'=';
     assert!(app::decode_service_request(&bad_key).is_err());

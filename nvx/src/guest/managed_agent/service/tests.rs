@@ -21,14 +21,24 @@ fn config() -> AgentConfig {
     }
 }
 
+thread_local! {
+    /// Whether the last service start asked for isolated namespaces.
+    static LAST_SERVICE_ISOLATE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn start_service_process(mut request: ExecRequest) -> Result<Exec, StartFailure> {
-    assert!(request.isolate, "a service must isolate its namespaces");
     assert!(!request.input, "a service must not stream standard input");
+    LAST_SERVICE_ISOLATE.set(Some(request.isolate));
     // The test's fake cgroup directory is not a real cgroup, and an unprivileged test process
     // cannot enter new namespaces.
     request.cgroup = None;
     request.isolate = false;
     init::Exec::start_simulated(request, None)
+}
+
+fn take_service_isolate() -> Option<bool> {
+    LAST_SERVICE_ISOLATE.take()
 }
 
 fn test_system() -> TestSystem {
@@ -44,11 +54,40 @@ fn start(
     command: &str,
     env: &[(&str, &str)],
 ) -> Result<ServiceEntry, ServiceError> {
+    start_with_shared(services, system, name, command, env, false)
+}
+
+fn start_shared(
+    services: &mut Services,
+    system: &mut TestSystem,
+    name: &str,
+    command: &str,
+    env: &[(&str, &str)],
+) -> Result<ServiceEntry, ServiceError> {
+    start_with_shared(services, system, name, command, env, true)
+}
+
+fn start_with_shared(
+    services: &mut Services,
+    system: &mut TestSystem,
+    name: &str,
+    command: &str,
+    env: &[(&str, &str)],
+    shared_namespaces: bool,
+) -> Result<ServiceEntry, ServiceError> {
     let env: Vec<(String, String)> = env
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
-    services.start(system, &config(), name, command, None, &env)
+    services.start(
+        system,
+        &config(),
+        name,
+        command,
+        None,
+        &env,
+        shared_namespaces,
+    )
 }
 
 fn reap(services: &mut Services, system: &mut TestSystem) {
@@ -119,6 +158,11 @@ fn starting_a_service_lists_it_running() {
     let mut system = test_system();
     let mut services = Services::new();
     let entry = start(&mut services, &mut system, "svc", "sleep 30", &[]).unwrap();
+    assert_eq!(
+        take_service_isolate(),
+        Some(true),
+        "a default service isolates its namespaces"
+    );
     let ServiceStatus::Running { pid, .. } = entry.status else {
         panic!("the new service is not running: {entry:?}");
     };
@@ -499,6 +543,123 @@ fn permanent_service_cgroup_errors_stop_retiring_after_a_limit() {
     }
     assert!(services.retiring.is_empty());
     assert!(!services.has_active());
+}
+
+#[test]
+fn a_shared_service_runs_in_the_agents_pid_namespace() {
+    if isolate_process_test(
+        "NVX_SERVICE_SHARED_NS_CHILD",
+        "guest::managed_agent::service::tests::a_shared_service_runs_in_the_agents_pid_namespace",
+    ) {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let out_path = temporary.path().join("ns");
+    let out = out_path.to_str().unwrap();
+    let mut system = test_system();
+    let mut services = Services::new();
+    let entry = start_shared(
+        &mut services,
+        &mut system,
+        "svc",
+        "readlink /proc/self/ns/pid > \"$OUT\"; sleep 30",
+        &[("OUT", out)],
+    )
+    .unwrap();
+    assert_eq!(
+        take_service_isolate(),
+        Some(false),
+        "a shared service does not isolate its namespaces"
+    );
+    assert!(is_running(entry.status));
+    wait_until(|| std::fs::read_to_string(&out_path).is_ok_and(|text| !text.trim().is_empty()));
+    let service_namespace = std::fs::read_to_string(&out_path).unwrap();
+    let agent_namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    assert_eq!(
+        service_namespace.trim(),
+        agent_namespace.to_string_lossy(),
+        "the shared service is not in the agent's PID namespace"
+    );
+    cleanup(&mut services, &mut system);
+}
+
+#[test]
+fn stopping_a_shared_service_kills_its_descendants_and_spares_outside_processes() {
+    if isolate_process_test(
+        "NVX_SERVICE_SHARED_STOP_CHILD",
+        "guest::managed_agent::service::tests::stopping_a_shared_service_kills_its_descendants_and_spares_outside_processes",
+    ) {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let ready_path = temporary.path().join("ready");
+    let ready = ready_path.to_str().unwrap();
+    let child_path = temporary.path().join("child");
+    let child = child_path.to_str().unwrap();
+    let mut outside = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exec sleep 30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut system = test_system();
+    let mut services = Services::new();
+    start_shared(
+        &mut services,
+        &mut system,
+        "svc",
+        "sleep 30 & printf '%s' \"$!\" > \"$CHILD\"; printf ready > \"$READY\"; \
+         while :; do sleep 1; done",
+        &[("READY", ready), ("CHILD", child)],
+    )
+    .unwrap();
+    assert_eq!(
+        take_service_isolate(),
+        Some(false),
+        "a shared service does not isolate its namespaces"
+    );
+    wait_until(|| {
+        ready_path.exists()
+            && child_path
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() > 0)
+    });
+    let child_pid = std::fs::read_to_string(&child_path)
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let child = ProcessId::from_positive(child_pid).unwrap();
+    assert!(matches!(
+        services.stop("svc", 5_000, 7, Instant::now()),
+        Ok(None)
+    ));
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        services
+            .entries
+            .iter()
+            .all(|service| service.exec.is_none())
+    });
+    wait_until(|| {
+        reap(&mut services, &mut system);
+        !ProcessId::live_userspace().unwrap().contains(&child)
+    });
+    let events = system.service_cgroup_events.lock().unwrap().clone();
+    assert!(
+        events
+            .iter()
+            .any(|(name, operation)| name.starts_with("svc-") && operation == "signal:15"),
+        "{events:?}"
+    );
+    assert!(
+        outside.try_wait().unwrap().is_none(),
+        "stopping the shared service killed a process outside it"
+    );
+    let _ = outside.kill();
+    let _ = outside.wait();
+    cleanup(&mut services, &mut system);
 }
 
 #[test]

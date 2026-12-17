@@ -254,7 +254,11 @@ impl ResourceRejected {
 /// working directory, and extra environment entries.
 ///
 /// The guest agent runs the command with `/bin/sh -c`, in the workload's identity and namespaces,
-/// with its own `service-<name>` cgroup and a 1 MiB ring log of standard output and error.
+/// with its own `service-<name>` cgroup and a 1 MiB ring log of standard output and error. With
+/// [`shared_namespaces`](ServiceSpec::shared_namespaces), the service instead runs in the guest's
+/// own PID, UTS and mount namespaces, like an execution that does not isolate, so its processes
+/// see the guest's `/proc` and mount tree; its `service-<name>` cgroup is still its own, so
+/// stopping it kills every descendant through the cgroup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceSpec {
     /// Service name: 1 to 32 bytes of `[a-z0-9-]`.
@@ -265,6 +269,10 @@ pub struct ServiceSpec {
     pub cwd: Option<String>,
     /// Extra environment entries layered over the guest agent's workload defaults.
     pub env: Vec<(String, String)>,
+    /// Whether the service shares the guest's PID, UTS and mount namespaces instead of running in
+    /// private ones; false by default, which isolates the service. Either way, its
+    /// `service-<name>` cgroup stays separate and owns its whole process tree.
+    pub shared_namespaces: bool,
 }
 
 impl ServiceSpec {
@@ -276,6 +284,7 @@ impl ServiceSpec {
             command: command.into(),
             cwd: None,
             env: Vec::new(),
+            shared_namespaces: false,
         }
     }
 
@@ -294,6 +303,14 @@ impl ServiceSpec {
     /// Returns this spec with `env` added to its environment entries.
     pub fn with_envs(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
         self.env.extend(env);
+        self
+    }
+
+    /// Returns this spec whose service shares the guest's PID, UTS and mount namespaces instead
+    /// of running in private ones. The service still gets its own `service-<name>` cgroup, so
+    /// stopping it kills its whole process tree and never an execution or the agent.
+    pub fn with_shared_namespaces(mut self) -> Self {
+        self.shared_namespaces = true;
         self
     }
 }
@@ -615,6 +632,7 @@ pub(crate) fn encode_service(
                 &spec.command,
                 spec.cwd.as_deref(),
                 &spec.env,
+                spec.shared_namespaces,
             )?,
             None,
         )),
